@@ -146,6 +146,10 @@ pub trait Trainer: Send + Sync + 'static {
 
 /// The real trainer used by the `worker` binary: `LeNet` on the full
 /// `FashionMNIST` training set.
+///
+/// Deliberately stateless: the dataset is loaded for each `FitRequest`
+/// rather than kept between them, so an idle worker holds no training data
+/// and every round trains on the local data as it is at that point.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct FashionMnistTrainer;
 
