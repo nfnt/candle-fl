@@ -154,7 +154,7 @@ fn skip_mismatched(
     results: &mut Vec<WorkerFitResult>,
 ) {
     results.retain(|result| {
-        let matches = same_parameters(expected, &result.weights);
+        let matches = same_parameters(expected, &result.update.weights);
         if !matches {
             warn!(
                 job_id = %job_id,
@@ -184,19 +184,18 @@ fn round_metrics(results: &[WorkerFitResult]) -> RoundMetrics {
     let workers: Vec<WorkerMetrics> = results
         .iter()
         .filter_map(|result| {
-            result.metrics.map(|metrics| WorkerMetrics {
+            result.update.metrics.map(|metrics| WorkerMetrics {
                 addr: result.addr,
-                loss: metrics.loss,
-                num_examples: metrics.num_examples,
+                metrics,
             })
         })
         .collect();
 
-    let counts: Vec<u64> = workers.iter().map(|w| w.num_examples).collect();
+    let counts: Vec<u64> = workers.iter().map(|w| w.metrics.num_examples).collect();
     let loss: f64 = workers
         .iter()
         .zip(shares(&counts))
-        .map(|(worker, share)| f64::from(worker.loss) * share)
+        .map(|(worker, share)| f64::from(worker.metrics.loss) * share)
         .sum();
 
     RoundMetrics {
@@ -220,7 +219,7 @@ fn average_weights(
 ) -> Result<HashMap<String, Tensor>, Error> {
     let counts = results
         .iter()
-        .map(|result| result.metrics.map(|metrics| metrics.num_examples))
+        .map(|result| result.update.metrics.map(|metrics| metrics.num_examples))
         .collect::<Option<Vec<u64>>>()
         .unwrap_or_else(|| {
             warn!(
@@ -234,6 +233,7 @@ fn average_weights(
 
     let (first, share) = contributions.next().ok_or(Error::NoResults)?;
     let mut average = first
+        .update
         .weights
         .iter()
         .map(|(name, tensor)| Ok((name.clone(), (tensor * share)?)))
@@ -241,7 +241,7 @@ fn average_weights(
 
     for (result, share) in contributions {
         for (name, sum) in &mut average {
-            *sum = (&*sum + (&result.weights[name] * share)?)?;
+            *sum = (&*sum + (&result.update.weights[name] * share)?)?;
         }
     }
 
@@ -280,8 +280,10 @@ mod tests {
     fn worker_fit_result(addr: &str, value: f64, metrics: Option<FitMetrics>) -> WorkerFitResult {
         WorkerFitResult {
             addr: addr.parse().unwrap(),
-            weights: tensor_map(value),
-            metrics,
+            update: WorkerUpdate {
+                weights: tensor_map(value),
+                metrics,
+            },
         }
     }
 
@@ -289,11 +291,13 @@ mod tests {
     fn result_with(addr: &str, weights: Vec<(&str, Tensor)>) -> WorkerFitResult {
         WorkerFitResult {
             addr: addr.parse().unwrap(),
-            weights: weights
-                .into_iter()
-                .map(|(name, tensor)| (name.to_string(), tensor))
-                .collect(),
-            metrics: None,
+            update: WorkerUpdate {
+                weights: weights
+                    .into_iter()
+                    .map(|(name, tensor)| (name.to_string(), tensor))
+                    .collect(),
+                metrics: None,
+            },
         }
     }
 
@@ -411,7 +415,7 @@ mod tests {
         let single = Tensor::new(vec![1.0f32], &Device::Cpu).unwrap();
         let retyped = vec![("a", tensor(vec![1.0])), ("b", single)];
 
-        let sent = result_with("127.0.0.1:1", expected()).weights;
+        let sent = result_with("127.0.0.1:1", expected()).update.weights;
         for mismatched in [missing, renamed, extra, reshaped, retyped] {
             // The mismatched result comes first: which worker finishes first
             // must not matter.
@@ -645,8 +649,8 @@ mod tests {
         assert_eq!(first_metrics.loss, 0.5);
         assert_eq!(first_metrics.num_examples, 100);
         assert_eq!(first_metrics.workers.len(), 1);
-        assert_eq!(first_metrics.workers[0].loss, 0.5);
-        assert_eq!(first_metrics.workers[0].num_examples, 100);
+        assert_eq!(first_metrics.workers[0].metrics.loss, 0.5);
+        assert_eq!(first_metrics.workers[0].metrics.num_examples, 100);
         assert_eq!(first_metrics.workers[0].addr, addr);
 
         let second = updates_rx.recv().await.expect("round 2 update");

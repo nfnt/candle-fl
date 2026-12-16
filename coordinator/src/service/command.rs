@@ -77,8 +77,8 @@ fn to_metrics(metrics: RoundMetrics) -> candlefl::RoundMetrics {
             .into_iter()
             .map(|worker| candlefl::WorkerMetrics {
                 address: worker.addr.to_string(),
-                loss: worker.loss,
-                num_examples: worker.num_examples,
+                loss: worker.metrics.loss,
+                num_examples: worker.metrics.num_examples,
             })
             .collect(),
     }
@@ -93,7 +93,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        state::Job,
+        state::{FitMetrics, Job},
         strategy::{Error, WorkerMetrics},
         test_util::tensor_map,
     };
@@ -127,8 +127,10 @@ mod tests {
                     num_examples: round * 10,
                     workers: vec![WorkerMetrics {
                         addr: "127.0.0.1:1".parse().unwrap(),
-                        loss,
-                        num_examples: round * 10,
+                        metrics: FitMetrics {
+                            loss,
+                            num_examples: round * 10,
+                        },
                     }],
                 };
 

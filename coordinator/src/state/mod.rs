@@ -17,9 +17,11 @@ use crate::{candlefl::CoordinatorMessage, state::worker::Worker};
 mod job;
 mod worker;
 
-/// Metrics from one worker's local training run, mirroring
-/// `candlefl::FitMetrics` on the wire but decoupled from it so the state
-/// module doesn't depend on the generated proto types.
+/// Metrics from one worker's local training run.
+///
+/// The validated counterpart of `candlefl::FitMetrics`: `PublisherService`
+/// only builds one from a worker's message once it has checked the values.
+/// `num_examples` is bounded such that summing it over workers can't overflow.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FitMetrics {
     pub loss: f32,
@@ -33,11 +35,11 @@ pub struct WorkerUpdate {
     pub metrics: Option<FitMetrics>,
 }
 
+/// One worker's update from a round of training.
 #[derive(Debug)]
 pub struct WorkerFitResult {
     pub addr: SocketAddr,
-    pub weights: HashMap<String, Tensor>,
-    pub metrics: Option<FitMetrics>,
+    pub update: WorkerUpdate,
 }
 
 #[derive(Debug, Error)]

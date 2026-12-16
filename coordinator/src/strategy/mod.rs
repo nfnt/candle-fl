@@ -8,7 +8,7 @@ use uuid::Uuid;
 pub use fed_avg::FedAvg;
 pub use runner::{RunStream, Runner};
 
-use crate::state::Job;
+use crate::state::{FitMetrics, Job};
 
 mod fed_avg;
 mod runner;
@@ -30,8 +30,7 @@ pub enum Error {
 #[derive(Clone, Debug)]
 pub struct WorkerMetrics {
     pub addr: SocketAddr,
-    pub loss: f32,
-    pub num_examples: u64,
+    pub metrics: FitMetrics,
 }
 
 /// A round's training metrics: a sample-weighted aggregate plus every

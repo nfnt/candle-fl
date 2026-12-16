@@ -299,11 +299,7 @@ async fn collect_fit_results(
 
     while let Some(outcome) = join_set.join_next().await {
         match outcome {
-            Ok((addr, Ok(update))) => succeeded.push(WorkerFitResult {
-                addr,
-                weights: update.weights,
-                metrics: update.metrics,
-            }),
+            Ok((addr, Ok(update))) => succeeded.push(WorkerFitResult { addr, update }),
             Ok((addr, Err(error))) => {
                 warn!(
                     job_id = %job_id,
@@ -513,6 +509,7 @@ mod tests {
         assert_eq!(result[0].addr, good_addr);
         assert_eq!(
             result[0]
+                .update
                 .weights
                 .get("a")
                 .unwrap()
@@ -546,6 +543,7 @@ mod tests {
         assert_eq!(result[0].addr, good_addr);
         assert_eq!(
             result[0]
+                .update
                 .weights
                 .get("a")
                 .unwrap()
