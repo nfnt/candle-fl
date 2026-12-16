@@ -94,7 +94,6 @@ impl Strategy for FedAvg {
         let mut weights = job.get_weights().await?;
 
         if num_rounds == 0 {
-            // No training happened, so there's nothing to report metrics on.
             send_update(&updates, job.id(), 0, weights, None).await;
             return Ok(());
         }
@@ -312,7 +311,6 @@ mod tests {
         Tensor::new(values, &Device::Cpu).unwrap()
     }
 
-    /// The average of `results`' "a" parameter.
     fn average_of_a(results: &[WorkerFitResult]) -> Vec<f64> {
         average_weights(Uuid::new_v4(), results).unwrap()["a"]
             .to_vec1()
@@ -599,7 +597,6 @@ mod tests {
             update.weights.get("a").unwrap().to_vec1::<f64>().unwrap(),
             vec![1.0, 1.0]
         );
-        // No training happened for the round-0 update.
         assert!(update.metrics.is_none());
         assert!(updates_rx.recv().await.is_none(), "only one update");
     }
@@ -616,10 +613,7 @@ mod tests {
 
         let responder_state = state.clone();
         let responder = tokio::spawn(async move {
-            // 1 WeightsRequest + 2 FitRequests, one worker each time. The
-            // WeightsRequest's metrics are ignored (there's no training
-            // behind it); the FitRequests' are what round 1 and 2's
-            // metrics come from.
+            // 1 WeightsRequest, whose metrics are ignored, + 2 FitRequests.
             for _ in 0..3 {
                 let message = receiver.recv().await.expect("a request");
                 assert_eq!(job_id_of(&message), job_id);
@@ -660,7 +654,6 @@ mod tests {
             second.weights.get("a").unwrap().to_vec1::<f64>().unwrap(),
             vec![2.0, 2.0]
         );
-        // Every round is labeled with the same worker address.
         assert_eq!(second.metrics.unwrap().workers[0].addr, addr);
 
         assert!(updates_rx.recv().await.is_none(), "only two updates");
@@ -680,14 +673,10 @@ mod tests {
 
         let responder_state = state.clone();
         let responder = tokio::spawn(async move {
-            // Answer the initial WeightsRequest, then drop the updates
-            // receiver *before* round 1's FitRequest is even answered, so
-            // by the time the strategy tries to send round 1's update the
-            // channel is deterministically already closed -- no race with
-            // the strategy's own send. If the strategy didn't stop early,
-            // it would go on to send a second FitRequest for round 2, which
-            // nothing here ever answers, and the test would time out
-            // instead of passing.
+            // The updates receiver is dropped *before* answering round 1's
+            // FitRequest, so the channel is always closed by the time the
+            // strategy sends round 1's update. If it didn't stop early, round
+            // 2's FitRequest would go unanswered and the test would time out.
             let message = receiver.recv().await.expect("a WeightsRequest");
             assert_eq!(job_id_of(&message), job_id);
             responder_state
@@ -705,7 +694,6 @@ mod tests {
 
         let strategy = FedAvg::new();
 
-        // Ending early because nobody is listening is not itself a failure.
         tokio::time::timeout(Duration::from_secs(5), strategy.fit(&job, 5, updates_tx))
             .await
             .expect("must not hang")

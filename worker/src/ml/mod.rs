@@ -69,7 +69,6 @@ fn train(
 
     let (varmap, model) = prepare_model(dev)?;
 
-    // Load weights
     {
         let mut tensor_data = varmap.data().lock().unwrap();
         for (name, var) in tensor_data.iter_mut() {

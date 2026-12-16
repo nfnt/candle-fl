@@ -13,7 +13,6 @@ use crate::state::{FitMetrics, Job};
 mod fed_avg;
 mod runner;
 
-/// Errors produced by a `Strategy`.
 #[derive(Debug, ThisError)]
 pub enum Error {
     #[error(transparent)]

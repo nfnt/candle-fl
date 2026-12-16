@@ -41,10 +41,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         match response.metrics {
             Some(metrics) => {
-                // Per-worker metrics are a variable-length list, so they
-                // don't fit as their own structured fields; fold them into
-                // one field instead of one log line per worker, so a round
-                // still logs exactly once.
+                // A variable-length list doesn't fit structured fields; fold
+                // it into one, so a round still logs exactly once.
                 let workers = metrics
                     .workers
                     .iter()

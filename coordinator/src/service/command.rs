@@ -38,9 +38,6 @@ impl<S: Strategy> Command for CommandService<S> {
             .start(rounds)
             .map_err(|e| Status::failed_precondition(e.to_string()))?;
 
-        // The error, if any, always arrives after every successful update:
-        // 'fit' only returns (ending the updates side of the run) after it
-        // has sent everything it's going to send.
         let responses = updates.map(|item| match item {
             Ok(update) => to_response(update),
             Err(e) => Err(Status::internal(format!("failed to train model: {e}"))),
@@ -117,9 +114,8 @@ mod tests {
                 #[allow(clippy::cast_precision_loss)]
                 let value = round as f64;
 
-                // A fixed, recognizable metrics value keyed off 'round', so
-                // a test can assert it survived the trip through
-                // 'to_response' unchanged.
+                // Keyed off 'round', so a test can assert that the metrics
+                // survive 'to_response' unchanged.
                 #[allow(clippy::cast_precision_loss)]
                 let loss = round as f32;
                 let metrics = RoundMetrics {

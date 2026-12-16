@@ -119,10 +119,8 @@ fn deserialize(data: &[u8]) -> Result<HashMap<String, Tensor>, candle_core::Erro
 
 /// Validate and convert a `FitResponse`'s wire metrics.
 ///
-/// Rejects a non-finite or negative loss as invalid rather than letting it
-/// through: this is untrusted network input, and a `NaN` in particular
-/// would silently poison every average it's folded into downstream. An
-/// implausibly high number of examples is rejected as well.
+/// This is untrusted network input, and a `NaN` loss in particular would
+/// silently poison every average it's folded into downstream.
 fn to_fit_metrics(metrics: Option<candlefl::FitMetrics>) -> Result<Option<FitMetrics>, Status> {
     let Some(metrics) = metrics else {
         return Ok(None);

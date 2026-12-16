@@ -159,7 +159,6 @@ impl State {
         }
     }
 
-    /// Register a newly connected worker.
     pub fn add_worker(&self, addr: SocketAddr, sender: mpsc::Sender<CoordinatorMessage>) {
         let mut inner = self.lock();
         inner.prune_disconnected();
@@ -345,13 +344,11 @@ mod tests {
     async fn add_job_prunes_disconnected_workers_from_the_snapshot() {
         let state = State::new();
 
-        // A worker that's already disconnected by the time it's added.
         let (dead_sender, dead_receiver) = mpsc::channel::<CoordinatorMessage>(1);
         drop(dead_receiver);
         let dead_addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
         state.add_worker(dead_addr, dead_sender);
 
-        // A live worker, added after the dead one.
         let (live_sender, mut live_receiver) = mpsc::channel(4);
         let live_addr: SocketAddr = "127.0.0.1:2".parse().unwrap();
         state.add_worker(live_addr, live_sender);

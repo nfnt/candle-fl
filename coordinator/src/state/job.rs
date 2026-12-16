@@ -58,13 +58,9 @@ pub struct Job {
     workers: Vec<Worker>,
     // Maximum time to wait for a single worker request, if any.
     deadline: Option<Duration>,
-    // Each in-flight request registers a oneshot sender here, keyed by the
-    // worker's address. It is removed either by 'complete', once a response
-    // arrives (valid or not), or by the request's own task, if it gives up on
-    // the worker (disconnect or deadline). The map is shared with those spawned
-    // tasks via the 'Arc<Mutex<_>>' so a task that gives up can remove its
-    // own entry, instead of leaving a stale sender behind for a later round
-    // to silently insert over and a late response to resolve incorrectly.
+    // In-flight requests, keyed by the worker's address. Shared with the
+    // spawned request tasks, so that one giving up on its worker can remove
+    // its own entry instead of leaving a stale sender behind.
     tasks: TaskMap,
 }
 
@@ -119,9 +115,6 @@ impl Job {
         )
         .await?;
 
-        // A 'WeightsRequest' involves no training, so only the weights
-        // themselves are of interest here -- any metrics on the update are
-        // meaningless for it and never populated by the caller anyway.
         Ok(update.weights)
     }
 
@@ -177,19 +170,14 @@ impl Job {
 
     /// Complete the pending request for `addr` with a worker's response.
     ///
-    /// Note on a residual race this cannot close: if the coordinator gives
-    /// up on a worker (deadline elapsed) and then registers a *new* request
-    /// for the same address (e.g. the next training round starts) before
-    /// that worker's original response arrives over the wire, the late
-    /// response will resolve the new request instead of erroring. The
-    /// worker-to-coordinator response path (`Publisher::publish`) is a
-    /// separate RPC from the one used to detect disconnects here, and
-    /// `FitResponse`/`WeightsResponse` carry no round or request token to
-    /// disambiguate. Closing that gap needs a protocol change, not just
-    /// bookkeeping. What this method does guarantee: a response for a
-    /// worker nobody is currently waiting on (the common case, since giving
-    /// up always removes the pending entry) is rejected rather than
-    /// silently accepted.
+    /// A response for a worker nobody is currently waiting on is rejected.
+    ///
+    /// This leaves a residual race: if the coordinator gives up on a worker
+    /// (deadline elapsed) and registers a *new* request for the same address
+    /// (e.g. for the next round) before the original response arrives, the
+    /// late response resolves the new request instead of erroring. Closing
+    /// that gap needs a protocol change, as `FitResponse`/`WeightsResponse`
+    /// carry no round or request token to tell them apart.
     pub(super) fn set_result(&self, addr: SocketAddr, update: WorkerUpdate) -> Result<(), Error> {
         self.complete(addr, Ok(update))
     }
@@ -212,7 +200,6 @@ impl Job {
         )
     }
 
-    /// Register a pending request for `addr`, returning the receiving half.
     fn register(&self, addr: SocketAddr) -> oneshot::Receiver<Response> {
         let (sender, receiver) = oneshot::channel();
         if self
@@ -555,18 +542,9 @@ mod tests {
 
     #[tokio::test]
     async fn late_response_after_giveup_is_unknown_completer() {
-        // A worker's pending entry is removed as soon as the coordinator
-        // gives up on it (deadline elapsed), rather than being left behind
-        // for some unrelated future 'insert' to silently overwrite. A late
-        // response arriving while nothing is pending for that worker is
-        // correctly rejected instead of resolving to nothing.
-        //
-        // This does NOT cover every case: if a *new* request for the same
-        // address is registered before the late response arrives (e.g. the
-        // next round starts first), the late response resolves the new
-        // request instead of erroring -- see the doc comment on
-        // 'Job::set_result' for why that residual race is a protocol gap,
-        // not something fixed here.
+        // Only covers a late response while nothing is pending for the
+        // worker; see 'Job::set_result' for the race that remains once a new
+        // request is registered.
         let (worker, _receiver) = connected_worker("127.0.0.1:1");
         let addr = worker.addr();
         let job = Job::new(Uuid::new_v4(), vec![worker], SHORT_DEADLINE);
