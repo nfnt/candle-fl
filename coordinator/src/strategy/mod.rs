@@ -20,6 +20,10 @@ pub enum Error {
     State(#[from] crate::state::Error),
     #[error("a training run is already in progress (job {0})")]
     AlreadyRunning(Uuid),
+    #[error("no worker returned usable weights")]
+    NoResults,
+    #[error("tensor operation failed: {0}")]
+    Candle(#[from] candle_core::Error),
 }
 
 /// One worker's contribution to a round's aggregate metrics.

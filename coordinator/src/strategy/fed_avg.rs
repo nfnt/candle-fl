@@ -6,7 +6,7 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::{
-    state::{Error as StateError, Job, WorkerFitResult},
+    state::{Job, WorkerFitResult},
     strategy::{Error, RoundMetrics, RoundUpdate, Strategy, WorkerMetrics},
 };
 
@@ -91,7 +91,28 @@ impl Strategy for FedAvg {
         num_rounds: u64,
         updates: mpsc::Sender<RoundUpdate>,
     ) -> Result<(), Error> {
-        Ok(run_rounds(job, num_rounds, updates).await?)
+        let mut weights = job.get_weights().await?;
+
+        if num_rounds == 0 {
+            // No training happened, so there's nothing to report metrics on.
+            send_update(&updates, job.id(), 0, weights, None).await;
+            return Ok(());
+        }
+
+        for round in 1..=num_rounds {
+            info!(job_id = %job.id(), "starting round {round}");
+            let mut results = job.fit_round(&weights).await?;
+            skip_mismatched(job.id(), &weights, &mut results);
+
+            let metrics = round_metrics(&results);
+            weights = average_weights(job.id(), &results)?;
+
+            if !send_update(&updates, job.id(), round, weights.clone(), Some(metrics)).await {
+                break;
+            }
+        }
+
+        Ok(())
     }
 }
 
@@ -122,35 +143,6 @@ async fn send_update(
     }
 
     delivered
-}
-
-async fn run_rounds(
-    job: &Job,
-    num_rounds: u64,
-    updates: mpsc::Sender<RoundUpdate>,
-) -> Result<(), StateError> {
-    let mut weights = job.get_weights().await?;
-
-    if num_rounds == 0 {
-        // No training happened, so there's nothing to report metrics on.
-        send_update(&updates, job.id(), 0, weights, None).await;
-        return Ok(());
-    }
-
-    for round in 1..=num_rounds {
-        info!(job_id = %job.id(), "starting round {round}");
-        let mut results = job.fit_round(&weights).await?;
-        skip_mismatched(job.id(), &weights, &mut results);
-
-        let metrics = round_metrics(&results);
-        weights = average_weights(job.id(), &results)?;
-
-        if !send_update(&updates, job.id(), round, weights.clone(), Some(metrics)).await {
-            break;
-        }
-    }
-
-    Ok(())
 }
 
 /// Drop the results that don't have the same parameters as `expected`, the
@@ -225,7 +217,7 @@ fn round_metrics(results: &[WorkerFitResult]) -> RoundMetrics {
 fn average_weights(
     job_id: Uuid,
     results: &[WorkerFitResult],
-) -> Result<HashMap<String, Tensor>, StateError> {
+) -> Result<HashMap<String, Tensor>, Error> {
     let counts = results
         .iter()
         .map(|result| result.metrics.map(|metrics| metrics.num_examples))
@@ -240,12 +232,12 @@ fn average_weights(
 
     let mut contributions = results.iter().zip(shares(&counts));
 
-    let (first, share) = contributions.next().ok_or(StateError::NoResults)?;
+    let (first, share) = contributions.next().ok_or(Error::NoResults)?;
     let mut average = first
         .weights
         .iter()
         .map(|(name, tensor)| Ok((name.clone(), (tensor * share)?)))
-        .collect::<Result<HashMap<_, _>, StateError>>()?;
+        .collect::<Result<HashMap<_, _>, Error>>()?;
 
     for (result, share) in contributions {
         for (name, sum) in &mut average {
@@ -404,7 +396,7 @@ mod tests {
     fn average_weights_empty_input_errors() {
         let err = average_weights(Uuid::new_v4(), &[]).unwrap_err();
 
-        assert!(matches!(err, StateError::NoResults));
+        assert!(matches!(err, Error::NoResults));
     }
 
     #[test]
@@ -579,7 +571,10 @@ mod tests {
 
         let err = strategy.fit(&job, 1, updates_tx).await.unwrap_err();
 
-        assert!(matches!(err, Error::State(StateError::NoWorkers(_))));
+        assert!(matches!(
+            err,
+            Error::State(crate::state::Error::NoWorkers(_))
+        ));
     }
 
     #[tokio::test]
@@ -803,6 +798,6 @@ mod tests {
     async fn fit_errors_if_every_worker_is_mismatched() {
         let err = fit_one_round(vec![mismatched_update()]).await.unwrap_err();
 
-        assert!(matches!(err, Error::State(StateError::NoResults)));
+        assert!(matches!(err, Error::NoResults));
     }
 }

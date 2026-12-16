@@ -151,7 +151,7 @@ mod tests {
             }
 
             if self.fails {
-                Err(Error::State(crate::state::Error::NoResults))
+                Err(Error::NoResults)
             } else {
                 Ok(())
             }

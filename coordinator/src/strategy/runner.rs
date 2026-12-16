@@ -173,7 +173,7 @@ mod tests {
             if self.panics {
                 panic!("GatedStrategy: intentional test panic");
             } else if self.fails {
-                Err(Error::State(crate::state::Error::NoResults))
+                Err(Error::NoResults)
             } else {
                 Ok(())
             }

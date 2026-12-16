@@ -62,8 +62,6 @@ pub enum Error {
     InvalidResponse { addr: SocketAddr, reason: String },
     #[error("job \"{0}\" failed: every worker disconnected, errored, or timed out")]
     AllWorkersFailed(Uuid),
-    #[error("no worker returned usable weights")]
-    NoResults,
 }
 
 /// The coordinator's shared state: connected workers and running jobs.
