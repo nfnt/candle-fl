@@ -238,26 +238,10 @@ impl Default for State {
 mod tests {
     use std::time::Duration;
 
-    use candle_core::Device;
     use tokio::sync::mpsc;
 
     use super::*;
-
-    fn tensor_map(value: f64) -> HashMap<String, Tensor> {
-        let mut map = HashMap::new();
-        map.insert(
-            "a".to_string(),
-            Tensor::new(vec![value, value], &Device::Cpu).unwrap(),
-        );
-        map
-    }
-
-    fn worker_update(value: f64) -> WorkerUpdate {
-        WorkerUpdate {
-            weights: tensor_map(value),
-            metrics: None,
-        }
-    }
+    use crate::test_util::worker_update;
 
     #[tokio::test]
     async fn set_fit_result_unknown_job_errors() {

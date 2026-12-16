@@ -157,15 +157,7 @@ mod tests {
 
     use super::*;
     use crate::candlefl::{FitResponse, WeightsResponse};
-
-    fn tensor_map(value: f64) -> HashMap<String, Tensor> {
-        let mut map = HashMap::new();
-        map.insert(
-            "a".to_string(),
-            Tensor::new(vec![value, value], &Device::Cpu).unwrap(),
-        );
-        map
-    }
+    use crate::test_util::tensor_map;
 
     fn with_remote_addr<T>(message: T, addr: &str) -> Request<T> {
         let mut request = Request::new(message);

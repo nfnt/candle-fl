@@ -88,13 +88,14 @@ fn to_metrics(metrics: RoundMetrics) -> candlefl::RoundMetrics {
 mod tests {
     use std::{collections::HashMap, sync::Arc};
 
-    use candle_core::{Device, Tensor};
+    use candle_core::Device;
     use tokio::sync::{Notify, mpsc};
 
     use super::*;
     use crate::{
         state::Job,
         strategy::{Error, WorkerMetrics},
+        test_util::tensor_map,
     };
 
     /// A test double that emits `rounds` successful updates, sharing `job`'s
@@ -113,13 +114,8 @@ mod tests {
             updates: mpsc::Sender<RoundUpdate>,
         ) -> Result<(), Error> {
             for round in 1..=self.rounds {
-                let mut weights = HashMap::new();
                 #[allow(clippy::cast_precision_loss)]
                 let value = round as f64;
-                weights.insert(
-                    "a".to_string(),
-                    Tensor::new(vec![value, value], &Device::Cpu).unwrap(),
-                );
 
                 // A fixed, recognizable metrics value keyed off 'round', so
                 // a test can assert it survived the trip through
@@ -140,7 +136,7 @@ mod tests {
                     .send(RoundUpdate {
                         job_id: job.id(),
                         round,
-                        weights,
+                        weights: tensor_map(value),
                         metrics: Some(metrics),
                     })
                     .await

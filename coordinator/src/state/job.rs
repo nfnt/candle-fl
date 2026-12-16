@@ -339,28 +339,12 @@ async fn collect_fit_results(
 mod tests {
     use std::time::Duration;
 
-    use candle_core::Device;
     use tokio::sync::mpsc;
 
     use super::*;
+    use crate::test_util::{tensor_map, worker_update};
 
     const SHORT_DEADLINE: Option<Duration> = Some(Duration::from_millis(20));
-
-    fn tensor_map(value: f64) -> HashMap<String, Tensor> {
-        let mut map = HashMap::new();
-        map.insert(
-            "a".to_string(),
-            Tensor::new(vec![value, value], &Device::Cpu).unwrap(),
-        );
-        map
-    }
-
-    fn worker_update(value: f64) -> WorkerUpdate {
-        WorkerUpdate {
-            weights: tensor_map(value),
-            metrics: None,
-        }
-    }
 
     /// A worker whose channel is already closed, simulating one that
     /// disconnected before ever being sent a message.

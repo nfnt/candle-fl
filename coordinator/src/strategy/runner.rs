@@ -123,11 +123,13 @@ impl Drop for RunGuard {
 mod tests {
     use std::collections::HashMap;
 
-    use candle_core::{Device, Tensor};
     use tokio::sync::Notify;
 
     use super::*;
-    use crate::state::{Job, WorkerUpdate};
+    use crate::{
+        state::{Job, WorkerUpdate},
+        test_util::tensor_map,
+    };
 
     /// A test double that emits `rounds` successful updates sharing `job`'s
     /// id, then waits for `release` before finishing -- successfully, with
@@ -148,17 +150,11 @@ mod tests {
             updates: mpsc::Sender<RoundUpdate>,
         ) -> Result<(), Error> {
             for round in 1..=self.rounds {
-                let mut weights = HashMap::new();
-                weights.insert(
-                    "a".to_string(),
-                    Tensor::new(vec![1.0], &Device::Cpu).unwrap(),
-                );
-
                 if updates
                     .send(RoundUpdate {
                         job_id: job.id(),
                         round,
-                        weights,
+                        weights: tensor_map(1.0),
                         metrics: None,
                     })
                     .await

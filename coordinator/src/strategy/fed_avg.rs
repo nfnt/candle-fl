@@ -274,6 +274,7 @@ mod tests {
     use crate::{
         candlefl::{CoordinatorMessage, coordinator_message::Message},
         state::{FitMetrics, State, WorkerFitResult, WorkerUpdate},
+        test_util::{tensor_map, worker_update},
     };
 
     fn worker_fit_result(addr: &str, value: f64, metrics: Option<FitMetrics>) -> WorkerFitResult {
@@ -529,22 +530,6 @@ mod tests {
         assert_eq!(metrics.loss, 0.0);
         assert_eq!(metrics.num_examples, 0);
         assert!(metrics.workers.is_empty());
-    }
-
-    fn tensor_map(value: f64) -> HashMap<String, Tensor> {
-        let mut map = HashMap::new();
-        map.insert(
-            "a".to_string(),
-            Tensor::new(vec![value, value], &Device::Cpu).unwrap(),
-        );
-        map
-    }
-
-    fn worker_update(value: f64) -> WorkerUpdate {
-        WorkerUpdate {
-            weights: tensor_map(value),
-            metrics: None,
-        }
     }
 
     fn worker_update_with_metrics(value: f64, loss: f32, num_examples: u64) -> WorkerUpdate {
