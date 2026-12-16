@@ -62,6 +62,9 @@ pub struct RedisStore {
 impl RedisStore {
     /// Connect to the Redis server at `url`.
     ///
+    /// A `rediss://` URL uses TLS. The server's certificate has to be trusted
+    /// by the operating system, or by the file in `SSL_CERT_FILE`.
+    ///
     /// # Errors
     ///
     /// Returns an error if the URL is invalid, the server can't be reached,
@@ -71,6 +74,10 @@ impl RedisStore {
     }
 
     async fn connect_with_prefix(url: &str, prefix: String) -> Result<Self, Error> {
+        // The 'redis' crate doesn't choose a provider, and would panic without
+        // one. Fails if there already is one, which is just as good.
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
         let info = url.into_connection_info()?;
         let settings = info
             .redis_settings()
@@ -160,8 +167,8 @@ impl From<RedisError> for Error {
     }
 }
 
-/// These need a Redis server at `REDIS_URL`, by default on localhost. Run
-/// them with `cargo test -p coordinator -- --ignored`.
+/// Most of these need a Redis server at `REDIS_URL`, by default on localhost.
+/// Run them with `cargo test -p coordinator -- --ignored`.
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -183,6 +190,22 @@ mod tests {
         let mut keys = vec![store.active_key()];
         keys.extend(checkpoints.iter().map(|c| store.job_key(c.job_id)));
         let () = store.connection().await.unwrap().del(keys).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_failed_tls_handshake_is_an_error() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("rediss://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            while let Ok((connection, _)) = listener.accept().await {
+                drop(connection);
+            }
+        });
+
+        let result = RedisStore::connect(&url).await;
+
+        server.abort();
+        assert!(matches!(result, Err(Error::Store(_))));
     }
 
     #[tokio::test]

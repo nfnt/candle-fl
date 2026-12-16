@@ -86,6 +86,10 @@ $ cargo run -r --bin coordinator -- --redis-url redis://127.0.0.1:6379
 - Checkpoints expire 7 days after they were last written. A job can't be
   resumed after that.
 
+Use a `rediss://` URL to connect with TLS. The server's certificate has to be
+trusted by the operating system. For a private certificate authority, set
+`SSL_CERT_FILE` to its certificate.
+
 Redis support is the `redis` feature of the `coordinator` crate, which is
 enabled by default. Build with `--no-default-features` to leave it out.
 
@@ -110,7 +114,7 @@ $ cargo test -p coordinator -- --ignored                # Redis tests, need a se
 - A job that is interrupted before it has its initial weights isn't resumed.
 - Workers aren't authenticated: any client can respond with another worker's
   ID.
-- Connections to Redis can't use TLS.
+- Connections to Redis can't use client certificates.
 - A worker that's still connected but internally wedged (e.g. stuck
   mid-epoch) is indistinguishable from one that's simply still training.
   See the module doc on `coordinator::state::job` for what the coordinator
