@@ -23,7 +23,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let uri: Uri = format!("http://{}", args.addr).parse()?;
 
     let channel = Channel::builder(uri.clone())
-        .user_agent("candle-fl-command/0.1.0")?
+        .user_agent(format!("candle-fl-command/{}", env!("CARGO_PKG_VERSION")))?
         .connect()
         .await?;
 
