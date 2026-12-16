@@ -4,3 +4,5 @@ pub mod candlefl {
 pub mod service;
 pub mod state;
 pub mod strategy;
+#[cfg(test)]
+mod test_util;

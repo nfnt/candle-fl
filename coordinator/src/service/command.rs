@@ -31,20 +31,13 @@ impl<S: Strategy> Command for CommandService<S> {
         &self,
         request: Request<TrainRequest>,
     ) -> Result<Response<TrainResponseStream>, Status> {
-        let request = request.into_inner();
-
-        // 'rounds' is u64 over the wire; clamp rather than wrap on 32-bit
-        // targets where 'usize' is narrower.
-        let rounds = usize::try_from(request.rounds).unwrap_or(usize::MAX);
+        let rounds = request.into_inner().rounds;
 
         let updates = self
             .runner
             .start(rounds)
             .map_err(|e| Status::failed_precondition(e.to_string()))?;
 
-        // The error, if any, always arrives after every successful update:
-        // 'fit' only returns (ending the updates side of the run) after it
-        // has sent everything it's going to send.
         let responses = updates.map(|item| match item {
             Ok(update) => to_response(update),
             Err(e) => Err(Status::internal(format!("failed to train model: {e}"))),
@@ -81,8 +74,8 @@ fn to_metrics(metrics: RoundMetrics) -> candlefl::RoundMetrics {
             .into_iter()
             .map(|worker| candlefl::WorkerMetrics {
                 address: worker.addr.to_string(),
-                loss: worker.loss,
-                num_examples: worker.num_examples,
+                loss: worker.metrics.loss,
+                num_examples: worker.metrics.num_examples,
             })
             .collect(),
     }
@@ -92,13 +85,14 @@ fn to_metrics(metrics: RoundMetrics) -> candlefl::RoundMetrics {
 mod tests {
     use std::{collections::HashMap, sync::Arc};
 
-    use candle_core::{Device, Tensor};
+    use candle_core::Device;
     use tokio::sync::{Notify, mpsc};
 
     use super::*;
     use crate::{
-        state::Job,
+        state::{FitMetrics, Job},
         strategy::{Error, WorkerMetrics},
+        test_util::tensor_map,
     };
 
     /// A test double that emits `rounds` successful updates, sharing `job`'s
@@ -112,22 +106,16 @@ mod tests {
     impl Strategy for ScriptedStrategy {
         async fn fit(
             &self,
-            job: &Job<'_>,
-            _num_rounds: usize,
+            job: &Job,
+            _num_rounds: u64,
             updates: mpsc::Sender<RoundUpdate>,
         ) -> Result<(), Error> {
             for round in 1..=self.rounds {
-                let mut weights = HashMap::new();
                 #[allow(clippy::cast_precision_loss)]
                 let value = round as f64;
-                weights.insert(
-                    "a".to_string(),
-                    Tensor::new(vec![value, value], &Device::Cpu).unwrap(),
-                );
 
-                // A fixed, recognizable metrics value keyed off 'round', so
-                // a test can assert it survived the trip through
-                // 'to_response' unchanged.
+                // Keyed off 'round', so a test can assert that the metrics
+                // survive 'to_response' unchanged.
                 #[allow(clippy::cast_precision_loss)]
                 let loss = round as f32;
                 let metrics = RoundMetrics {
@@ -135,8 +123,10 @@ mod tests {
                     num_examples: round * 10,
                     workers: vec![WorkerMetrics {
                         addr: "127.0.0.1:1".parse().unwrap(),
-                        loss,
-                        num_examples: round * 10,
+                        metrics: FitMetrics {
+                            loss,
+                            num_examples: round * 10,
+                        },
                     }],
                 };
 
@@ -144,7 +134,7 @@ mod tests {
                     .send(RoundUpdate {
                         job_id: job.id(),
                         round,
-                        weights,
+                        weights: tensor_map(value),
                         metrics: Some(metrics),
                     })
                     .await
@@ -155,7 +145,7 @@ mod tests {
             }
 
             if self.fails {
-                Err(Error::State(crate::state::Error::NoResults))
+                Err(Error::NoResults)
             } else {
                 Ok(())
             }
@@ -286,8 +276,8 @@ mod tests {
     impl Strategy for BlockingStrategy {
         async fn fit(
             &self,
-            _job: &Job<'_>,
-            _num_rounds: usize,
+            _job: &Job,
+            _num_rounds: u64,
             _updates: mpsc::Sender<RoundUpdate>,
         ) -> Result<(), Error> {
             self.release.notified().await;

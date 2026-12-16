@@ -37,7 +37,7 @@ impl Subscriber for SubscriberService {
 
         let (sender, receiver) = mpsc::channel(32);
 
-        self.state.add_worker(addr, sender).await;
+        self.state.add_worker(addr, sender);
 
         Ok(Response::new(
             Box::pin(ReceiverStream::new(receiver).map(Ok)) as Self::SubscribeStream,

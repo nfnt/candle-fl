@@ -47,6 +47,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let (health_reporter, health_service) = health_reporter();
     health_reporter
+        .set_serving::<CommandServer<CommandService<FedAvg>>>()
+        .await;
+    health_reporter
         .set_serving::<PublisherServer<PublisherService>>()
         .await;
     health_reporter

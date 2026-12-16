@@ -6,7 +6,7 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::{
-    state::{Error as StateError, Job, WorkerFitResult},
+    state::{Job, WorkerFitResult},
     strategy::{Error, RoundMetrics, RoundUpdate, Strategy, WorkerMetrics},
 };
 
@@ -49,12 +49,12 @@ impl Strategy for FedAvg {
     ///
     /// let (sender, mut receiver) = mpsc::channel(4);
     /// let addr = "127.0.0.1:1".parse().unwrap();
-    /// state.add_worker(addr, sender).await;
+    /// state.add_worker(addr, sender);
     ///
     /// // In a real coordinator, 'Runner' creates and removes the job around
     /// // a strategy's 'fit' call; here there's no 'Runner' involved, so the
     /// // example does that itself.
-    /// let job = state.add_job(uuid::Uuid::new_v4()).await;
+    /// let job = state.add_job(uuid::Uuid::new_v4());
     ///
     /// let responder = {
     ///     let state = state.clone();
@@ -68,7 +68,7 @@ impl Strategy for FedAvg {
     ///         let mut weights = HashMap::new();
     ///         weights.insert("a".to_string(), Tensor::new(vec![1.0, 1.0], &Device::Cpu)?);
     ///         let update = WorkerUpdate { weights, metrics: None };
-    ///         state.set_fit_result(job_id, addr, update).await
+    ///         state.set_fit_result(job_id, addr, update)
     ///     })
     /// };
     ///
@@ -81,17 +81,37 @@ impl Strategy for FedAvg {
     /// assert_eq!(update.round, 0);
     /// assert_eq!(update.weights.get("a").unwrap().to_vec1::<f64>()?, vec![1.0, 1.0]);
     ///
-    /// job.remove().await;
+    /// state.remove_job(job.id());
     /// # Ok(())
     /// # }
     /// ```
     async fn fit(
         &self,
-        job: &Job<'_>,
-        num_rounds: usize,
+        job: &Job,
+        num_rounds: u64,
         updates: mpsc::Sender<RoundUpdate>,
     ) -> Result<(), Error> {
-        Ok(run_rounds(job, num_rounds, updates).await?)
+        let mut weights = job.get_weights().await?;
+
+        if num_rounds == 0 {
+            send_update(&updates, job.id(), 0, weights, None).await;
+            return Ok(());
+        }
+
+        for round in 1..=num_rounds {
+            info!(job_id = %job.id(), "starting round {round}");
+            let mut results = job.fit_round(&weights).await?;
+            skip_mismatched(job.id(), &weights, &mut results);
+
+            let metrics = round_metrics(&results);
+            weights = average_weights(job.id(), &results)?;
+
+            if !send_update(&updates, job.id(), round, weights.clone(), Some(metrics)).await {
+                break;
+            }
+        }
+
+        Ok(())
     }
 }
 
@@ -124,200 +144,121 @@ async fn send_update(
     delivered
 }
 
-async fn run_rounds(
-    job: &Job<'_>,
-    num_rounds: usize,
-    updates: mpsc::Sender<RoundUpdate>,
-) -> Result<(), StateError> {
-    let mut weights = job.get_weights().await?;
-
-    if num_rounds == 0 {
-        // No training happened, so there's nothing to report metrics on.
-        send_update(&updates, job.id(), 0, weights, None).await;
-        return Ok(());
-    }
-
-    for round in 0..num_rounds {
-        info!(job_id = %job.id(), "starting round {}", round + 1);
-        let results = job.fit_round(weights.clone()).await?;
-
-        let metrics = round_metrics(&results);
-        weights = average_weights(contributions(job.id(), results))?;
-
-        // 'round' is a loop index over 'usize'; clamp rather than wrap on
-        // 32-bit targets where 'usize' is narrower than the wire type.
-        let round_number = u64::try_from(round + 1).unwrap_or(u64::MAX);
-        if !send_update(
-            &updates,
-            job.id(),
-            round_number,
-            weights.clone(),
-            Some(metrics),
-        )
-        .await
-        {
-            break;
+/// Drop the results that don't have the same parameters as `expected`, the
+/// weights that the workers started this round from. Those can't be averaged
+/// with the others.
+fn skip_mismatched(
+    job_id: Uuid,
+    expected: &HashMap<String, Tensor>,
+    results: &mut Vec<WorkerFitResult>,
+) {
+    results.retain(|result| {
+        let matches = same_parameters(expected, &result.update.weights);
+        if !matches {
+            warn!(
+                job_id = %job_id,
+                addr = %result.addr,
+                "worker returned different parameters than it was sent; skipping its result"
+            );
         }
-    }
+        matches
+    });
+}
 
-    Ok(())
+/// Whether both sets of weights have the same parameter names, with the same
+/// shape and data type each.
+fn same_parameters(a: &HashMap<String, Tensor>, b: &HashMap<String, Tensor>) -> bool {
+    // With equal lengths, finding every name means the sets match.
+    a.len() == b.len()
+        && a.iter().all(|(name, a)| {
+            b.get(name)
+                .is_some_and(|b| a.shape() == b.shape() && a.dtype() == b.dtype())
+        })
 }
 
 /// Build this round's `RoundMetrics` from its raw per-worker results: one
-/// `WorkerMetrics` entry for each worker that reported metrics (a
-/// `WeightsResponse` never does, and a worker can fail to), and a
-/// sample-weighted mean loss across those.
-///
-/// Falls back to an unweighted mean of the reported losses if the reported
-/// sample counts summed to zero -- dividing by zero examples otherwise.
+/// `WorkerMetrics` entry for each worker that reported metrics (a worker can
+/// fail to), and a sample-weighted mean loss across those.
 fn round_metrics(results: &[WorkerFitResult]) -> RoundMetrics {
     let workers: Vec<WorkerMetrics> = results
         .iter()
         .filter_map(|result| {
-            result.metrics.map(|metrics| WorkerMetrics {
+            result.update.metrics.map(|metrics| WorkerMetrics {
                 addr: result.addr,
-                loss: metrics.loss,
-                num_examples: metrics.num_examples,
+                metrics,
             })
         })
         .collect();
 
-    let total_examples: u64 = workers.iter().map(|w| w.num_examples).sum();
-
-    let loss = if total_examples > 0 {
-        // Both operands are sample/loss magnitudes far below f64's 52-bit
-        // mantissa for any dataset this trains on.
-        #[allow(clippy::cast_precision_loss)]
-        let weighted: f64 = workers
-            .iter()
-            .map(|w| f64::from(w.loss) * w.num_examples as f64)
-            .sum();
-        #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
-        let mean = (weighted / total_examples as f64) as f32;
-        mean
-    } else if workers.is_empty() {
-        0.0
-    } else {
-        #[allow(clippy::cast_precision_loss)]
-        let mean = workers.iter().map(|w| w.loss).sum::<f32>() / workers.len() as f32;
-        mean
-    };
+    let counts: Vec<u64> = workers.iter().map(|w| w.metrics.num_examples).collect();
+    let loss: f64 = workers
+        .iter()
+        .zip(shares(&counts))
+        .map(|(worker, share)| f64::from(worker.metrics.loss) * share)
+        .sum();
 
     RoundMetrics {
-        loss,
-        num_examples: total_examples,
+        #[allow(clippy::cast_possible_truncation)]
+        loss: loss as f32,
+        num_examples: counts.iter().sum(),
         workers,
     }
 }
 
-/// Turn a round's raw per-worker results into `average_weights` inputs,
-/// weighting each worker's contribution by its reported sample count.
+/// Average the workers' weights, each weighted by its reported sample count.
 ///
-/// Falls back to an equal weight of 1 for every contribution -- an
-/// unweighted mean, matching plain `FedAvg` -- if any worker didn't report
-/// metrics, or the reported sample counts summed to zero. Mixing real
-/// sample weights with a stand-in for a missing one would silently distort
-/// the average rather than just degrade it, so the round backs off
-/// uniformly instead.
-fn contributions(
+/// Falls back to an unweighted mean if any worker didn't report metrics:
+/// mixing real sample counts with a stand-in for a missing one would
+/// silently distort the average rather than just degrade it.
+///
+/// All results must have the same parameters, see `skip_mismatched`.
+fn average_weights(
     job_id: Uuid,
-    results: Vec<WorkerFitResult>,
-) -> Vec<(HashMap<String, Tensor>, u64)> {
-    let total_examples = results
+    results: &[WorkerFitResult],
+) -> Result<HashMap<String, Tensor>, Error> {
+    let counts = results
         .iter()
-        .map(|result| result.metrics.map(|metrics| metrics.num_examples))
-        .sum::<Option<u64>>();
-
-    match total_examples {
-        Some(total) if total > 0 => results
-            .into_iter()
-            .map(|result| {
-                let num_examples = result
-                    .metrics
-                    .expect("every result has metrics: checked above")
-                    .num_examples;
-                (result.weights, num_examples)
-            })
-            .collect(),
-        Some(_) => {
-            warn!(
-                job_id = %job_id,
-                "every worker reported zero training examples this round; falling back to an unweighted average"
-            );
-            results
-                .into_iter()
-                .map(|result| (result.weights, 1))
-                .collect()
-        }
-        None => {
+        .map(|result| result.update.metrics.map(|metrics| metrics.num_examples))
+        .collect::<Option<Vec<u64>>>()
+        .unwrap_or_else(|| {
             warn!(
                 job_id = %job_id,
                 "not every worker reported training metrics this round; falling back to an unweighted average"
             );
-            results
-                .into_iter()
-                .map(|result| (result.weights, 1))
-                .collect()
+            vec![1; results.len()]
+        });
+
+    let mut contributions = results.iter().zip(shares(&counts));
+
+    let (first, share) = contributions.next().ok_or(Error::NoResults)?;
+    let mut average = first
+        .update
+        .weights
+        .iter()
+        .map(|(name, tensor)| Ok((name.clone(), (tensor * share)?)))
+        .collect::<Result<HashMap<_, _>, Error>>()?;
+
+    for (result, share) in contributions {
+        for (name, sum) in &mut average {
+            *sum = (&*sum + (&result.update.weights[name] * share)?)?;
         }
     }
+
+    Ok(average)
 }
 
-fn average_weights(
-    contributions: Vec<(HashMap<String, Tensor>, u64)>,
-) -> Result<HashMap<String, Tensor>, StateError> {
-    if contributions.is_empty() {
-        return Err(StateError::NoResults);
+/// Each sample count's fraction of the total, or equal fractions if there
+/// are no samples at all.
+// Sample and worker counts are far below f64's 52-bit mantissa.
+#[allow(clippy::cast_precision_loss)]
+fn shares(counts: &[u64]) -> Vec<f64> {
+    let total: f64 = counts.iter().map(|&count| count as f64).sum();
+
+    if total > 0.0 {
+        counts.iter().map(|&count| count as f64 / total).collect()
+    } else {
+        vec![1.0 / counts.len() as f64; counts.len()]
     }
-
-    // Sum tensors per key two ways: weighted by each contribution's sample
-    // count (the normal path), and plainly alongside a contributor count
-    // (the fallback for a key whose contributing weight sums to zero, e.g.
-    // every worker that reported this key legitimately reported zero local
-    // examples -- dividing by that zero weight makes no sense, but
-    // discarding the actual reported values in favor of a zero tensor is
-    // worse, so fall back to an unweighted mean of them instead).
-    let mut sums: HashMap<String, (Tensor, u64, Tensor, u64)> = HashMap::new();
-
-    for (tensor_map, weight) in contributions {
-        // `weight` is a sample count, far below f64's 52-bit mantissa.
-        #[allow(clippy::cast_precision_loss)]
-        let weight_f64 = weight as f64;
-
-        for (name, tensor) in tensor_map {
-            let scaled = (weight_f64 * &tensor)?;
-            match sums.remove(&name) {
-                Some((weighted, weight_total, plain, count)) => {
-                    sums.insert(
-                        name,
-                        (
-                            (weighted + scaled)?,
-                            weight_total + weight,
-                            (plain + &tensor)?,
-                            count + 1,
-                        ),
-                    );
-                }
-                None => {
-                    sums.insert(name, (scaled, weight, tensor, 1));
-                }
-            };
-        }
-    }
-
-    let mut result = HashMap::with_capacity(sums.len());
-    for (name, (weighted, weight_total, plain, count)) in sums {
-        // `weight_total` and `count` are sample/contributor counts, far
-        // below f64's 52-bit mantissa.
-        #[allow(clippy::cast_precision_loss)]
-        let (numerator, divisor) = if weight_total > 0 {
-            (weighted, weight_total as f64)
-        } else {
-            (plain, count as f64)
-        };
-        result.insert(name, (divisor.recip() * numerator)?);
-    }
-
-    Ok(result)
 }
 
 #[cfg(test)]
@@ -332,315 +273,173 @@ mod tests {
     use crate::{
         candlefl::{CoordinatorMessage, coordinator_message::Message},
         state::{FitMetrics, State, WorkerFitResult, WorkerUpdate},
+        test_util::{tensor_map, worker_update},
     };
-
-    /// Wrap each map with a weight of 1, matching plain (unweighted)
-    /// federated averaging -- the behavior these older tests assert.
-    fn equal_weight(maps: Vec<HashMap<String, Tensor>>) -> Vec<(HashMap<String, Tensor>, u64)> {
-        maps.into_iter().map(|map| (map, 1)).collect()
-    }
-
-    #[test]
-    fn test_average_weights_trivial() {
-        let dev = Device::Cpu;
-
-        let tensor1 = Tensor::new(vec![1.0, 1.0], &dev).unwrap();
-        let tensor2 = Tensor::new(vec![1.0, 1.0], &dev).unwrap();
-
-        let mut weights_per_worker = Vec::new();
-        let mut map = HashMap::new();
-        map.insert("a".to_string(), tensor1);
-        map.insert("b".to_string(), tensor2);
-        weights_per_worker.push(map);
-
-        let result = average_weights(equal_weight(weights_per_worker)).unwrap();
-
-        assert_eq!(result.len(), 2);
-        assert_eq!(
-            result.get("a").unwrap().to_vec1::<f64>().unwrap(),
-            vec![1.0, 1.0]
-        );
-        assert_eq!(
-            result.get("b").unwrap().to_vec1::<f64>().unwrap(),
-            vec![1.0, 1.0]
-        );
-    }
-
-    #[test]
-    fn test_average_weights_complex() {
-        let dev = Device::Cpu;
-
-        let tensor1 = Tensor::new(vec![vec![1.0, 2.0], vec![2.0, 1.0]], &dev).unwrap();
-        let tensor2 = Tensor::new(vec![vec![1.0, 2.0], vec![2.0, 1.0]], &dev).unwrap();
-
-        let mut weights_per_worker = Vec::with_capacity(2);
-        let mut map = HashMap::new();
-        map.insert("a".to_string(), tensor1);
-        map.insert("b".to_string(), tensor2);
-        weights_per_worker.push(map);
-
-        let tensor3 = Tensor::new(vec![vec![2.0, 1.0], vec![1.0, 2.0]], &dev).unwrap();
-        let tensor4 = Tensor::new(vec![vec![2.0, 1.0], vec![1.0, 2.0]], &dev).unwrap();
-
-        let mut map = HashMap::new();
-        map.insert("a".to_string(), tensor3);
-        map.insert("b".to_string(), tensor4);
-        weights_per_worker.push(map);
-
-        let result = average_weights(equal_weight(weights_per_worker)).unwrap();
-
-        assert_eq!(result.len(), 2);
-        assert_eq!(
-            result.get("a").unwrap().to_vec2::<f64>().unwrap(),
-            vec![vec![1.5, 1.5], vec![1.5, 1.5]],
-        );
-        assert_eq!(
-            result.get("b").unwrap().to_vec2::<f64>().unwrap(),
-            vec![vec![1.5, 1.5], vec![1.5, 1.5]],
-        );
-    }
-
-    #[test]
-    fn test_average_weights_missing_key() {
-        let dev = Device::Cpu;
-
-        let mut map1 = HashMap::new();
-        map1.insert("a".to_string(), Tensor::new(vec![2.0, 2.0], &dev).unwrap());
-        map1.insert("b".to_string(), Tensor::new(vec![4.0, 4.0], &dev).unwrap());
-
-        let mut map2 = HashMap::new();
-        map2.insert("a".to_string(), Tensor::new(vec![4.0, 4.0], &dev).unwrap());
-        // "b" is missing from this worker's response.
-
-        let result = average_weights(equal_weight(vec![map1, map2])).unwrap();
-
-        assert_eq!(result.len(), 2);
-        assert_eq!(
-            result.get("a").unwrap().to_vec1::<f64>().unwrap(),
-            vec![3.0, 3.0]
-        );
-        assert_eq!(
-            result.get("b").unwrap().to_vec1::<f64>().unwrap(),
-            vec![4.0, 4.0]
-        );
-    }
-
-    #[test]
-    fn test_average_weights_empty_input_errors() {
-        let err = average_weights(vec![]).unwrap_err();
-
-        assert!(matches!(err, StateError::NoResults));
-    }
-
-    #[test]
-    fn test_average_weights_shape_mismatch_errors() {
-        let dev = Device::Cpu;
-
-        let mut map1 = HashMap::new();
-        map1.insert("a".to_string(), Tensor::new(vec![1.0, 1.0], &dev).unwrap());
-
-        let mut map2 = HashMap::new();
-        // Same key, incompatible shape.
-        map2.insert(
-            "a".to_string(),
-            Tensor::new(vec![1.0, 1.0, 1.0], &dev).unwrap(),
-        );
-
-        let err = average_weights(equal_weight(vec![map1, map2])).unwrap_err();
-
-        assert!(matches!(err, StateError::Candle(_)));
-    }
-
-    #[test]
-    fn test_average_weights_three_workers_differing_keys() {
-        let dev = Device::Cpu;
-
-        let mut map1 = HashMap::new();
-        map1.insert("a".to_string(), Tensor::new(vec![3.0], &dev).unwrap());
-        map1.insert("b".to_string(), Tensor::new(vec![6.0], &dev).unwrap());
-
-        let mut map2 = HashMap::new();
-        map2.insert("a".to_string(), Tensor::new(vec![3.0], &dev).unwrap());
-        map2.insert("c".to_string(), Tensor::new(vec![9.0], &dev).unwrap());
-
-        let mut map3 = HashMap::new();
-        map3.insert("a".to_string(), Tensor::new(vec![3.0], &dev).unwrap());
-        map3.insert("b".to_string(), Tensor::new(vec![12.0], &dev).unwrap());
-        map3.insert("c".to_string(), Tensor::new(vec![21.0], &dev).unwrap());
-
-        let result = average_weights(equal_weight(vec![map1, map2, map3])).unwrap();
-
-        assert_eq!(result.len(), 3);
-        // "a" present in all 3 -> divisor 3.
-        assert_eq!(
-            result.get("a").unwrap().to_vec1::<f64>().unwrap(),
-            vec![3.0]
-        );
-        // "b" present in 2 -> divisor 2.
-        assert_eq!(
-            result.get("b").unwrap().to_vec1::<f64>().unwrap(),
-            vec![9.0]
-        );
-        // "c" present in 2 -> divisor 2.
-        assert_eq!(
-            result.get("c").unwrap().to_vec1::<f64>().unwrap(),
-            vec![15.0]
-        );
-    }
-
-    #[test]
-    fn test_average_weights_preserves_dtype() {
-        let dev = Device::Cpu;
-
-        let mut map = HashMap::new();
-        map.insert(
-            "a".to_string(),
-            Tensor::new(vec![1.0f32, 1.0], &dev)
-                .unwrap()
-                .to_dtype(DType::F32)
-                .unwrap(),
-        );
-
-        let result = average_weights(equal_weight(vec![map])).unwrap();
-
-        assert_eq!(result.get("a").unwrap().dtype(), DType::F32);
-    }
-
-    #[test]
-    fn test_average_weights_is_sample_weighted() {
-        let dev = Device::Cpu;
-
-        let mut map1 = HashMap::new();
-        map1.insert("a".to_string(), Tensor::new(vec![1.0], &dev).unwrap());
-
-        let mut map2 = HashMap::new();
-        map2.insert("a".to_string(), Tensor::new(vec![2.0], &dev).unwrap());
-
-        // Weighted 1:3, so the average leans toward the second contribution:
-        // (1.0 * 1 + 2.0 * 3) / 4 = 1.75, not the unweighted 1.5.
-        let result = average_weights(vec![(map1, 1), (map2, 3)]).unwrap();
-
-        assert_eq!(
-            result.get("a").unwrap().to_vec1::<f64>().unwrap(),
-            vec![1.75]
-        );
-    }
-
-    #[test]
-    fn test_average_weights_falls_back_to_an_unweighted_mean_for_a_zero_weight_key() {
-        let dev = Device::Cpu;
-
-        // "a" is contributed by two workers with a real, nonzero weight
-        // each. "b" is contributed only by a third worker reporting weight
-        // 0 (e.g. it legitimately had zero local examples this round, but
-        // still sent a tensor). "a" should still be weighted normally; "b"
-        // can't be, so it should fall back to a plain mean of the values
-        // actually reported for it rather than being silently zeroed.
-        let mut map1 = HashMap::new();
-        map1.insert("a".to_string(), Tensor::new(vec![1.0], &dev).unwrap());
-
-        let mut map2 = HashMap::new();
-        map2.insert("a".to_string(), Tensor::new(vec![2.0], &dev).unwrap());
-
-        let mut map3 = HashMap::new();
-        map3.insert("b".to_string(), Tensor::new(vec![5.0], &dev).unwrap());
-
-        let result = average_weights(vec![(map1, 1), (map2, 3), (map3, 0)]).unwrap();
-
-        // "a": sample-weighted as usual: (1.0 * 1 + 2.0 * 3) / 4 = 1.75.
-        assert_eq!(
-            result.get("a").unwrap().to_vec1::<f64>().unwrap(),
-            vec![1.75]
-        );
-        // "b": only one contributor, at weight 0 -- falls back to that
-        // contributor's own value instead of being zeroed.
-        assert_eq!(
-            result.get("b").unwrap().to_vec1::<f64>().unwrap(),
-            vec![5.0]
-        );
-    }
 
     fn worker_fit_result(addr: &str, value: f64, metrics: Option<FitMetrics>) -> WorkerFitResult {
         WorkerFitResult {
             addr: addr.parse().unwrap(),
-            weights: tensor_map(value),
-            metrics,
+            update: WorkerUpdate {
+                weights: tensor_map(value),
+                metrics,
+            },
+        }
+    }
+
+    /// A result without metrics, holding exactly the given parameters.
+    fn result_with(addr: &str, weights: Vec<(&str, Tensor)>) -> WorkerFitResult {
+        WorkerFitResult {
+            addr: addr.parse().unwrap(),
+            update: WorkerUpdate {
+                weights: weights
+                    .into_iter()
+                    .map(|(name, tensor)| (name.to_string(), tensor))
+                    .collect(),
+                metrics: None,
+            },
+        }
+    }
+
+    fn samples(num_examples: u64) -> Option<FitMetrics> {
+        Some(FitMetrics {
+            loss: 0.1,
+            num_examples,
+        })
+    }
+
+    fn tensor(values: Vec<f64>) -> Tensor {
+        Tensor::new(values, &Device::Cpu).unwrap()
+    }
+
+    fn average_of_a(results: &[WorkerFitResult]) -> Vec<f64> {
+        average_weights(Uuid::new_v4(), results).unwrap()["a"]
+            .to_vec1()
+            .unwrap()
+    }
+
+    #[test]
+    fn average_weights_of_a_single_worker_is_the_identity() {
+        let results = [worker_fit_result("127.0.0.1:1", 3.0, samples(7))];
+
+        assert_eq!(average_of_a(&results), vec![3.0, 3.0]);
+    }
+
+    #[test]
+    fn average_weights_averages_every_parameter() {
+        let matrix = |rows: Vec<Vec<f64>>| Tensor::new(rows, &Device::Cpu).unwrap();
+        let results = [
+            result_with(
+                "127.0.0.1:1",
+                vec![
+                    ("a", matrix(vec![vec![1.0, 2.0], vec![2.0, 1.0]])),
+                    ("b", tensor(vec![4.0])),
+                ],
+            ),
+            result_with(
+                "127.0.0.1:2",
+                vec![
+                    ("a", matrix(vec![vec![2.0, 1.0], vec![1.0, 2.0]])),
+                    ("b", tensor(vec![8.0])),
+                ],
+            ),
+        ];
+
+        let average = average_weights(Uuid::new_v4(), &results).unwrap();
+
+        assert_eq!(average.len(), 2);
+        assert_eq!(
+            average["a"].to_vec2::<f64>().unwrap(),
+            vec![vec![1.5, 1.5], vec![1.5, 1.5]]
+        );
+        assert_eq!(average["b"].to_vec1::<f64>().unwrap(), vec![6.0]);
+    }
+
+    #[test]
+    fn average_weights_is_sample_weighted() {
+        let results = [
+            worker_fit_result("127.0.0.1:1", 1.0, samples(10)),
+            worker_fit_result("127.0.0.1:2", 2.0, samples(30)),
+        ];
+
+        // (1.0 * 10 + 2.0 * 30) / 40 = 1.75, not the unweighted 1.5.
+        assert_eq!(average_of_a(&results), vec![1.75, 1.75]);
+    }
+
+    #[test]
+    fn average_weights_ignores_a_worker_without_samples() {
+        let results = [
+            worker_fit_result("127.0.0.1:1", 1.0, samples(10)),
+            worker_fit_result("127.0.0.1:2", 2.0, samples(0)),
+        ];
+
+        assert_eq!(average_of_a(&results), vec![1.0, 1.0]);
+    }
+
+    #[test]
+    fn average_weights_is_unweighted_when_metrics_are_missing() {
+        let results = [
+            worker_fit_result("127.0.0.1:1", 1.0, samples(10)),
+            worker_fit_result("127.0.0.1:2", 2.0, None),
+        ];
+
+        assert_eq!(average_of_a(&results), vec![1.5, 1.5]);
+    }
+
+    #[test]
+    fn average_weights_is_unweighted_when_total_examples_is_zero() {
+        let results = [
+            worker_fit_result("127.0.0.1:1", 1.0, samples(0)),
+            worker_fit_result("127.0.0.1:2", 2.0, samples(0)),
+        ];
+
+        assert_eq!(average_of_a(&results), vec![1.5, 1.5]);
+    }
+
+    #[test]
+    fn average_weights_empty_input_errors() {
+        let err = average_weights(Uuid::new_v4(), &[]).unwrap_err();
+
+        assert!(matches!(err, Error::NoResults));
+    }
+
+    #[test]
+    fn skip_mismatched_keeps_only_results_with_the_expected_parameters() {
+        let expected = || vec![("a", tensor(vec![1.0])), ("b", tensor(vec![1.0]))];
+        let missing = vec![("a", tensor(vec![1.0]))];
+        let renamed = vec![("a", tensor(vec![1.0])), ("c", tensor(vec![1.0]))];
+        let mut extra = expected();
+        extra.push(("c", tensor(vec![1.0])));
+        let reshaped = vec![("a", tensor(vec![1.0])), ("b", tensor(vec![1.0, 1.0]))];
+        let single = Tensor::new(vec![1.0f32], &Device::Cpu).unwrap();
+        let retyped = vec![("a", tensor(vec![1.0])), ("b", single)];
+
+        let sent = result_with("127.0.0.1:1", expected()).update.weights;
+        for mismatched in [missing, renamed, extra, reshaped, retyped] {
+            // The mismatched result comes first: which worker finishes first
+            // must not matter.
+            let mut results = vec![
+                result_with("127.0.0.1:1", mismatched),
+                result_with("127.0.0.1:2", expected()),
+            ];
+
+            skip_mismatched(Uuid::new_v4(), &sent, &mut results);
+
+            assert_eq!(results.len(), 1);
+            assert_eq!(results[0].addr, "127.0.0.1:2".parse().unwrap());
         }
     }
 
     #[test]
-    fn contributions_weights_by_reported_sample_count() {
-        let results = vec![
-            worker_fit_result(
-                "127.0.0.1:1",
-                1.0,
-                Some(FitMetrics {
-                    loss: 0.1,
-                    num_examples: 10,
-                }),
-            ),
-            worker_fit_result(
-                "127.0.0.1:2",
-                2.0,
-                Some(FitMetrics {
-                    loss: 0.2,
-                    num_examples: 30,
-                }),
-            ),
+    fn average_weights_preserves_dtype() {
+        let single = || Tensor::new(vec![1.0f32, 1.0], &Device::Cpu).unwrap();
+        let results = [
+            result_with("127.0.0.1:1", vec![("a", single())]),
+            result_with("127.0.0.1:2", vec![("a", single())]),
         ];
 
-        let weighted = contributions(Uuid::new_v4(), results);
+        let average = average_weights(Uuid::new_v4(), &results).unwrap();
 
-        let weights: Vec<u64> = weighted.iter().map(|(_, weight)| *weight).collect();
-        assert_eq!(weights, vec![10, 30]);
-    }
-
-    #[test]
-    fn contributions_falls_back_to_unweighted_when_metrics_are_missing() {
-        let results = vec![
-            worker_fit_result(
-                "127.0.0.1:1",
-                1.0,
-                Some(FitMetrics {
-                    loss: 0.1,
-                    num_examples: 10,
-                }),
-            ),
-            // This worker didn't report metrics at all.
-            worker_fit_result("127.0.0.1:2", 2.0, None),
-        ];
-
-        let weighted = contributions(Uuid::new_v4(), results);
-
-        let weights: Vec<u64> = weighted.iter().map(|(_, weight)| *weight).collect();
-        assert_eq!(weights, vec![1, 1]);
-    }
-
-    #[test]
-    fn contributions_falls_back_to_unweighted_when_total_examples_is_zero() {
-        let results = vec![
-            worker_fit_result(
-                "127.0.0.1:1",
-                1.0,
-                Some(FitMetrics {
-                    loss: 0.1,
-                    num_examples: 0,
-                }),
-            ),
-            worker_fit_result(
-                "127.0.0.1:2",
-                2.0,
-                Some(FitMetrics {
-                    loss: 0.2,
-                    num_examples: 0,
-                }),
-            ),
-        ];
-
-        let weighted = contributions(Uuid::new_v4(), results);
-
-        let weights: Vec<u64> = weighted.iter().map(|(_, weight)| *weight).collect();
-        assert_eq!(weights, vec![1, 1]);
+        assert_eq!(average["a"].dtype(), DType::F32);
     }
 
     #[test]
@@ -726,20 +525,13 @@ mod tests {
         assert_eq!(metrics.num_examples, 0);
     }
 
-    fn tensor_map(value: f64) -> HashMap<String, Tensor> {
-        let mut map = HashMap::new();
-        map.insert(
-            "a".to_string(),
-            Tensor::new(vec![value, value], &Device::Cpu).unwrap(),
-        );
-        map
-    }
+    #[test]
+    fn round_metrics_without_any_reported_metrics_is_zero() {
+        let metrics = round_metrics(&[worker_fit_result("127.0.0.1:1", 1.0, None)]);
 
-    fn worker_update(value: f64) -> WorkerUpdate {
-        WorkerUpdate {
-            weights: tensor_map(value),
-            metrics: None,
-        }
+        assert_eq!(metrics.loss, 0.0);
+        assert_eq!(metrics.num_examples, 0);
+        assert!(metrics.workers.is_empty());
     }
 
     fn worker_update_with_metrics(value: f64, loss: f32, num_examples: u64) -> WorkerUpdate {
@@ -760,13 +552,16 @@ mod tests {
     #[tokio::test]
     async fn fit_no_workers_errors() {
         let state = State::new();
-        let job = state.add_job(Uuid::new_v4()).await;
+        let job = state.add_job(Uuid::new_v4());
         let strategy = FedAvg::new();
         let (updates_tx, _updates_rx) = mpsc::channel(4);
 
         let err = strategy.fit(&job, 1, updates_tx).await.unwrap_err();
 
-        assert!(matches!(err, Error::State(StateError::NoWorkers(_))));
+        assert!(matches!(
+            err,
+            Error::State(crate::state::Error::NoWorkers(_))
+        ));
     }
 
     #[tokio::test]
@@ -774,9 +569,9 @@ mod tests {
         let state = State::new();
         let (sender, mut receiver) = mpsc::channel(4);
         let addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
-        state.add_worker(addr, sender).await;
+        state.add_worker(addr, sender);
 
-        let job = state.add_job(Uuid::new_v4()).await;
+        let job = state.add_job(Uuid::new_v4());
         let job_id = job.id();
 
         let responder_state = state.clone();
@@ -785,7 +580,6 @@ mod tests {
             assert_eq!(job_id_of(&message), job_id);
             responder_state
                 .set_fit_result(job_id, addr, worker_update(1.0))
-                .await
                 .unwrap();
         });
 
@@ -803,7 +597,6 @@ mod tests {
             update.weights.get("a").unwrap().to_vec1::<f64>().unwrap(),
             vec![1.0, 1.0]
         );
-        // No training happened for the round-0 update.
         assert!(update.metrics.is_none());
         assert!(updates_rx.recv().await.is_none(), "only one update");
     }
@@ -813,23 +606,19 @@ mod tests {
         let state = State::new();
         let (sender, mut receiver) = mpsc::channel(4);
         let addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
-        state.add_worker(addr, sender).await;
+        state.add_worker(addr, sender);
 
-        let job = state.add_job(Uuid::new_v4()).await;
+        let job = state.add_job(Uuid::new_v4());
         let job_id = job.id();
 
         let responder_state = state.clone();
         let responder = tokio::spawn(async move {
-            // 1 WeightsRequest + 2 FitRequests, one worker each time. The
-            // WeightsRequest's metrics are ignored (there's no training
-            // behind it); the FitRequests' are what round 1 and 2's
-            // metrics come from.
+            // 1 WeightsRequest, whose metrics are ignored, + 2 FitRequests.
             for _ in 0..3 {
                 let message = receiver.recv().await.expect("a request");
                 assert_eq!(job_id_of(&message), job_id);
                 responder_state
                     .set_fit_result(job_id, addr, worker_update_with_metrics(2.0, 0.5, 100))
-                    .await
                     .unwrap();
             }
         });
@@ -854,8 +643,8 @@ mod tests {
         assert_eq!(first_metrics.loss, 0.5);
         assert_eq!(first_metrics.num_examples, 100);
         assert_eq!(first_metrics.workers.len(), 1);
-        assert_eq!(first_metrics.workers[0].loss, 0.5);
-        assert_eq!(first_metrics.workers[0].num_examples, 100);
+        assert_eq!(first_metrics.workers[0].metrics.loss, 0.5);
+        assert_eq!(first_metrics.workers[0].metrics.num_examples, 100);
         assert_eq!(first_metrics.workers[0].addr, addr);
 
         let second = updates_rx.recv().await.expect("round 2 update");
@@ -865,7 +654,6 @@ mod tests {
             second.weights.get("a").unwrap().to_vec1::<f64>().unwrap(),
             vec![2.0, 2.0]
         );
-        // Every round is labeled with the same worker address.
         assert_eq!(second.metrics.unwrap().workers[0].addr, addr);
 
         assert!(updates_rx.recv().await.is_none(), "only two updates");
@@ -876,28 +664,23 @@ mod tests {
         let state = State::new();
         let (sender, mut receiver) = mpsc::channel(4);
         let addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
-        state.add_worker(addr, sender).await;
+        state.add_worker(addr, sender);
 
-        let job = state.add_job(Uuid::new_v4()).await;
+        let job = state.add_job(Uuid::new_v4());
         let job_id = job.id();
 
         let (updates_tx, updates_rx) = mpsc::channel(4);
 
         let responder_state = state.clone();
         let responder = tokio::spawn(async move {
-            // Answer the initial WeightsRequest, then drop the updates
-            // receiver *before* round 1's FitRequest is even answered, so
-            // by the time the strategy tries to send round 1's update the
-            // channel is deterministically already closed -- no race with
-            // the strategy's own send. If the strategy didn't stop early,
-            // it would go on to send a second FitRequest for round 2, which
-            // nothing here ever answers, and the test would time out
-            // instead of passing.
+            // The updates receiver is dropped *before* answering round 1's
+            // FitRequest, so the channel is always closed by the time the
+            // strategy sends round 1's update. If it didn't stop early, round
+            // 2's FitRequest would go unanswered and the test would time out.
             let message = receiver.recv().await.expect("a WeightsRequest");
             assert_eq!(job_id_of(&message), job_id);
             responder_state
                 .set_fit_result(job_id, addr, worker_update(1.0))
-                .await
                 .unwrap();
 
             drop(updates_rx);
@@ -906,17 +689,92 @@ mod tests {
             assert_eq!(job_id_of(&message), job_id);
             responder_state
                 .set_fit_result(job_id, addr, worker_update(1.0))
-                .await
                 .unwrap();
         });
 
         let strategy = FedAvg::new();
 
-        // Ending early because nobody is listening is not itself a failure.
         tokio::time::timeout(Duration::from_secs(5), strategy.fit(&job, 5, updates_tx))
             .await
             .expect("must not hang")
             .unwrap();
         responder.await.unwrap();
+    }
+
+    /// Run one round with a worker for each of `updates`. The first one also
+    /// provides the initial weights, `tensor_map(1.0)`.
+    async fn fit_one_round(updates: Vec<WorkerUpdate>) -> Result<RoundUpdate, Error> {
+        let state = State::new();
+        let mut workers = Vec::new();
+        for (port, update) in (1..).zip(updates) {
+            let addr = SocketAddr::from(([127, 0, 0, 1], port));
+            let (sender, receiver) = mpsc::channel(4);
+            state.add_worker(addr, sender);
+            workers.push((addr, receiver, update));
+        }
+        let job = state.add_job(Uuid::new_v4());
+        let job_id = job.id();
+
+        let responder = tokio::spawn(async move {
+            let (addr, receiver, _) = &mut workers[0];
+            receiver.recv().await.expect("a WeightsRequest");
+            state
+                .set_fit_result(job_id, *addr, worker_update(1.0))
+                .unwrap();
+
+            // Keep the receivers, so that no worker counts as disconnected.
+            let mut receivers = Vec::new();
+            for (addr, mut receiver, update) in workers {
+                receiver.recv().await.expect("a FitRequest");
+                state.set_fit_result(job_id, addr, update).unwrap();
+                receivers.push(receiver);
+            }
+            receivers
+        });
+
+        let (updates_tx, mut updates_rx) = mpsc::channel(4);
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            FedAvg::new().fit(&job, 1, updates_tx),
+        )
+        .await
+        .expect("must not hang");
+        responder.await.unwrap();
+
+        result.map(|()| updates_rx.try_recv().expect("a round 1 update"))
+    }
+
+    fn mismatched_update() -> WorkerUpdate {
+        WorkerUpdate {
+            weights: HashMap::from([("other".to_string(), tensor(vec![9.0]))]),
+            metrics: samples(90),
+        }
+    }
+
+    #[tokio::test]
+    async fn fit_skips_a_mismatched_worker() {
+        let update = fit_one_round(vec![
+            mismatched_update(),
+            worker_update_with_metrics(2.0, 0.5, 10),
+        ])
+        .await
+        .unwrap();
+
+        assert_eq!(update.weights.len(), 1);
+        assert_eq!(
+            update.weights["a"].to_vec1::<f64>().unwrap(),
+            vec![2.0, 2.0]
+        );
+        // The skipped worker doesn't count towards the metrics either.
+        let metrics = update.metrics.unwrap();
+        assert_eq!(metrics.num_examples, 10);
+        assert_eq!(metrics.workers.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn fit_errors_if_every_worker_is_mismatched() {
+        let err = fit_one_round(vec![mismatched_update()]).await.unwrap_err();
+
+        assert!(matches!(err, Error::NoResults));
     }
 }

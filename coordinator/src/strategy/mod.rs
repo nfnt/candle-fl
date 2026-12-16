@@ -8,26 +8,28 @@ use uuid::Uuid;
 pub use fed_avg::FedAvg;
 pub use runner::{RunStream, Runner};
 
-use crate::state::Job;
+use crate::state::{FitMetrics, Job};
 
 mod fed_avg;
 mod runner;
 
-/// Errors produced by a `Strategy`.
 #[derive(Debug, ThisError)]
 pub enum Error {
     #[error(transparent)]
     State(#[from] crate::state::Error),
     #[error("a training run is already in progress (job {0})")]
     AlreadyRunning(Uuid),
+    #[error("no worker returned usable weights")]
+    NoResults,
+    #[error("tensor operation failed: {0}")]
+    Candle(#[from] candle_core::Error),
 }
 
 /// One worker's contribution to a round's aggregate metrics.
 #[derive(Clone, Debug)]
 pub struct WorkerMetrics {
     pub addr: SocketAddr,
-    pub loss: f32,
-    pub num_examples: u64,
+    pub metrics: FitMetrics,
 }
 
 /// A round's training metrics: a sample-weighted aggregate plus every
@@ -66,8 +68,8 @@ pub trait Strategy: Send + Sync + 'static {
     /// error -- there is nobody left to report a failure to.
     fn fit(
         &self,
-        job: &Job<'_>,
-        num_rounds: usize,
+        job: &Job,
+        num_rounds: u64,
         updates: mpsc::Sender<RoundUpdate>,
     ) -> impl Future<Output = Result<(), Error>> + Send;
 }

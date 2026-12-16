@@ -13,14 +13,6 @@ all-features = false
 [advisories]
 version = 2
 yanked = "deny"
-ignore = [
-    # 'paste' is unmaintained (archived by its author, no replacement
-    # planned). It's a transitive compile-time proc-macro dependency via
-    # candle-core -> gemm, several levels below anything this project
-    # controls; it isn't linked into the built binaries. There is no safe
-    # upgrade -- re-evaluate when candle-core drops the dependency.
-    "RUSTSEC-2024-0436",
-]
 
 [licenses]
 version = 2

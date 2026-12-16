@@ -1,10 +1,8 @@
 use std::{
-    panic::AssertUnwindSafe,
     pin::Pin,
     sync::{Arc, Mutex},
 };
 
-use futures_util::FutureExt as _;
 use tokio::sync::mpsc;
 use tokio_stream::{Stream, StreamExt, wrappers::ReceiverStream};
 use tracing::info;
@@ -56,7 +54,7 @@ impl<S: Strategy> Runner<S> {
     /// notices a closed `updates` channel on its next send, i.e. at the end
     /// of whatever round is currently in progress (see `RoundUpdate`'s
     /// producers), so a `start` arriving in that window is still rejected.
-    pub fn start(&self, num_rounds: usize) -> Result<RunStream, Error> {
+    pub fn start(&self, num_rounds: u64) -> Result<RunStream, Error> {
         let mut slot = self.slot.lock().expect("runner slot lock");
 
         if let Some(&job_id) = slot.as_ref() {
@@ -69,6 +67,8 @@ impl<S: Strategy> Runner<S> {
 
         let guard = RunGuard {
             slot: Arc::clone(&self.slot),
+            state: self.state.clone(),
+            job_id,
         };
 
         // A buffer of one keeps at most one round of weights in flight
@@ -77,36 +77,20 @@ impl<S: Strategy> Runner<S> {
         let (error_tx, error_rx) = mpsc::channel(1);
 
         let strategy = Arc::clone(&self.strategy);
-        let state = self.state.clone();
         tokio::spawn(async move {
-            let _guard = guard;
+            // Rebound as a local so it drops before the captured 'error_tx':
+            // by the time the caller sees the stream end, the job is gone
+            // and the slot is free again.
+            let guard = guard;
 
-            let job = state.add_job(job_id).await;
+            let job = guard.state.add_job(job_id);
 
-            info!(job_id = %job.id(), "starting job");
+            info!(%job_id, "starting job");
 
-            // The job is removed on every exit path from 'fit', including a
-            // panic partway through a round -- otherwise it leaks for the
-            // lifetime of the coordinator process. 'catch_unwind' only
-            // catches the panic long enough to run that cleanup; it's then
-            // resumed so the task still ends up panicking, same as before
-            // this wrapping.
-            let result = AssertUnwindSafe(strategy.fit(&job, num_rounds, updates_tx))
-                .catch_unwind()
-                .await;
-            job.remove().await;
-
-            info!(job_id = %job.id(), "finished job");
-
-            match result {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => {
-                    // If the caller already walked away, 'updates_tx' was
-                    // dropped along with 'error_tx' having nowhere to go
-                    // either -- nobody is left to report the failure to.
-                    let _ = error_tx.send(e).await;
-                }
-                Err(panic) => std::panic::resume_unwind(panic),
+            if let Err(e) = strategy.fit(&job, num_rounds, updates_tx).await {
+                // If the caller already walked away, nobody is left to
+                // report the failure to.
+                let _ = error_tx.send(e).await;
             }
         });
 
@@ -117,14 +101,20 @@ impl<S: Strategy> Runner<S> {
     }
 }
 
-/// Releases a `Runner`'s slot on drop, regardless of why the run's task
-/// ended.
+/// Cleans up after a run on drop, regardless of why its task ended --
+/// including a panic partway through a round: removes the job, which would
+/// otherwise leak for the lifetime of the coordinator process, then releases
+/// the `Runner`'s slot.
 struct RunGuard {
     slot: Slot,
+    state: State,
+    job_id: Uuid,
 }
 
 impl Drop for RunGuard {
     fn drop(&mut self) {
+        self.state.remove_job(self.job_id);
+        info!(job_id = %self.job_id, "finished job");
         *self.slot.lock().expect("runner slot lock") = None;
     }
 }
@@ -133,11 +123,13 @@ impl Drop for RunGuard {
 mod tests {
     use std::collections::HashMap;
 
-    use candle_core::{Device, Tensor};
     use tokio::sync::Notify;
 
     use super::*;
-    use crate::state::Job;
+    use crate::{
+        state::{Job, WorkerUpdate},
+        test_util::tensor_map,
+    };
 
     /// A test double that emits `rounds` successful updates sharing `job`'s
     /// id, then waits for `release` before finishing -- successfully, with
@@ -153,22 +145,16 @@ mod tests {
     impl Strategy for GatedStrategy {
         async fn fit(
             &self,
-            job: &Job<'_>,
-            _num_rounds: usize,
+            job: &Job,
+            _num_rounds: u64,
             updates: mpsc::Sender<RoundUpdate>,
         ) -> Result<(), Error> {
             for round in 1..=self.rounds {
-                let mut weights = HashMap::new();
-                weights.insert(
-                    "a".to_string(),
-                    Tensor::new(vec![1.0], &Device::Cpu).unwrap(),
-                );
-
                 if updates
                     .send(RoundUpdate {
                         job_id: job.id(),
                         round,
-                        weights,
+                        weights: tensor_map(1.0),
                         metrics: None,
                     })
                     .await
@@ -183,7 +169,7 @@ mod tests {
             if self.panics {
                 panic!("GatedStrategy: intentional test panic");
             } else if self.fails {
-                Err(Error::State(crate::state::Error::NoResults))
+                Err(Error::NoResults)
             } else {
                 Ok(())
             }
@@ -373,7 +359,16 @@ mod tests {
         let responses = collect(stream).await;
         assert!(responses.is_empty());
 
-        let err = Job::probe(&state, job_id).get_weights().await.unwrap_err();
+        let err = state
+            .set_fit_result(
+                job_id,
+                "127.0.0.1:1".parse().unwrap(),
+                WorkerUpdate {
+                    weights: HashMap::new(),
+                    metrics: None,
+                },
+            )
+            .unwrap_err();
         assert!(
             matches!(err, crate::state::Error::UnknownJob(id) if id == job_id),
             "expected the job to have been removed, got {err:?}"
