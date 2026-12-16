@@ -31,11 +31,7 @@ impl<S: Strategy> Command for CommandService<S> {
         &self,
         request: Request<TrainRequest>,
     ) -> Result<Response<TrainResponseStream>, Status> {
-        let request = request.into_inner();
-
-        // 'rounds' is u64 over the wire; clamp rather than wrap on 32-bit
-        // targets where 'usize' is narrower.
-        let rounds = usize::try_from(request.rounds).unwrap_or(usize::MAX);
+        let rounds = request.into_inner().rounds;
 
         let updates = self
             .runner
@@ -113,7 +109,7 @@ mod tests {
         async fn fit(
             &self,
             job: &Job,
-            _num_rounds: usize,
+            _num_rounds: u64,
             updates: mpsc::Sender<RoundUpdate>,
         ) -> Result<(), Error> {
             for round in 1..=self.rounds {
@@ -287,7 +283,7 @@ mod tests {
         async fn fit(
             &self,
             _job: &Job,
-            _num_rounds: usize,
+            _num_rounds: u64,
             _updates: mpsc::Sender<RoundUpdate>,
         ) -> Result<(), Error> {
             self.release.notified().await;

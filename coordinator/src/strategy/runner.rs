@@ -54,7 +54,7 @@ impl<S: Strategy> Runner<S> {
     /// notices a closed `updates` channel on its next send, i.e. at the end
     /// of whatever round is currently in progress (see `RoundUpdate`'s
     /// producers), so a `start` arriving in that window is still rejected.
-    pub fn start(&self, num_rounds: usize) -> Result<RunStream, Error> {
+    pub fn start(&self, num_rounds: u64) -> Result<RunStream, Error> {
         let mut slot = self.slot.lock().expect("runner slot lock");
 
         if let Some(&job_id) = slot.as_ref() {
@@ -144,7 +144,7 @@ mod tests {
         async fn fit(
             &self,
             job: &Job,
-            _num_rounds: usize,
+            _num_rounds: u64,
             updates: mpsc::Sender<RoundUpdate>,
         ) -> Result<(), Error> {
             for round in 1..=self.rounds {

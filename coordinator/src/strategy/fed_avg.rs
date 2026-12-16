@@ -88,7 +88,7 @@ impl Strategy for FedAvg {
     async fn fit(
         &self,
         job: &Job,
-        num_rounds: usize,
+        num_rounds: u64,
         updates: mpsc::Sender<RoundUpdate>,
     ) -> Result<(), Error> {
         Ok(run_rounds(job, num_rounds, updates).await?)
@@ -126,7 +126,7 @@ async fn send_update(
 
 async fn run_rounds(
     job: &Job,
-    num_rounds: usize,
+    num_rounds: u64,
     updates: mpsc::Sender<RoundUpdate>,
 ) -> Result<(), StateError> {
     let mut weights = job.get_weights().await?;
@@ -137,25 +137,14 @@ async fn run_rounds(
         return Ok(());
     }
 
-    for round in 0..num_rounds {
-        info!(job_id = %job.id(), "starting round {}", round + 1);
+    for round in 1..=num_rounds {
+        info!(job_id = %job.id(), "starting round {round}");
         let results = job.fit_round(&weights).await?;
 
         let metrics = round_metrics(&results);
         weights = average_weights(contributions(job.id(), results))?;
 
-        // 'round' is a loop index over 'usize'; clamp rather than wrap on
-        // 32-bit targets where 'usize' is narrower than the wire type.
-        let round_number = u64::try_from(round + 1).unwrap_or(u64::MAX);
-        if !send_update(
-            &updates,
-            job.id(),
-            round_number,
-            weights.clone(),
-            Some(metrics),
-        )
-        .await
-        {
+        if !send_update(&updates, job.id(), round, weights.clone(), Some(metrics)).await {
             break;
         }
     }

@@ -67,7 +67,7 @@ pub trait Strategy: Send + Sync + 'static {
     fn fit(
         &self,
         job: &Job,
-        num_rounds: usize,
+        num_rounds: u64,
         updates: mpsc::Sender<RoundUpdate>,
     ) -> impl Future<Output = Result<(), Error>> + Send;
 }
