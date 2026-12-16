@@ -48,8 +48,9 @@ use crate::{
     state::{Error, WorkerFitResult, WorkerUpdate, worker::Worker},
 };
 
-type TaskMap = Arc<Mutex<HashMap<SocketAddr, oneshot::Sender<WorkerUpdate>>>>;
-type FitOutcome = (SocketAddr, Result<WorkerUpdate, Error>);
+type Response = Result<WorkerUpdate, Error>;
+type TaskMap = Arc<Mutex<HashMap<SocketAddr, oneshot::Sender<Response>>>>;
+type FitOutcome = (SocketAddr, Response);
 
 /// One training run's view of the workers taking part in it.
 pub struct Job {
@@ -58,9 +59,9 @@ pub struct Job {
     // Maximum time to wait for a single worker request, if any.
     deadline: Option<Duration>,
     // Each in-flight request registers a oneshot sender here, keyed by the
-    // worker's address. It is removed either by 'set_result', once a
-    // response arrives, or by the request's own task, if it gives up on the
-    // worker (disconnect or deadline). The map is shared with those spawned
+    // worker's address. It is removed either by 'complete', once a response
+    // arrives (valid or not), or by the request's own task, if it gives up on
+    // the worker (disconnect or deadline). The map is shared with those spawned
     // tasks via the 'Arc<Mutex<_>>' so a task that gives up can remove its
     // own entry, instead of leaving a stale sender behind for a later round
     // to silently insert over and a late response to resolve incorrectly.
@@ -90,7 +91,7 @@ impl Job {
     /// # Errors
     ///
     /// Returns an error if the job has no connected workers, or the worker
-    /// disconnects or times out before responding.
+    /// disconnects, times out, or sends an invalid response.
     pub async fn get_weights(&self) -> Result<HashMap<String, Tensor>, Error> {
         let job_id = self.id;
 
@@ -190,15 +191,29 @@ impl Job {
     /// up always removes the pending entry) is rejected rather than
     /// silently accepted.
     pub(super) fn set_result(&self, addr: SocketAddr, update: WorkerUpdate) -> Result<(), Error> {
+        self.complete(addr, Ok(update))
+    }
+
+    /// Fail the pending request for `addr`, because the worker's response
+    /// was invalid.
+    ///
+    /// The worker is still connected and won't respond again, so without
+    /// this the request would stay pending until the deadline, or forever if
+    /// there is none.
+    pub(super) fn reject_result(&self, addr: SocketAddr, reason: String) -> Result<(), Error> {
+        self.complete(addr, Err(Error::InvalidResponse { addr, reason }))
+    }
+
+    fn complete(&self, addr: SocketAddr, response: Response) -> Result<(), Error> {
         let sender = self.tasks.lock().expect("tasks lock").remove(&addr);
         sender.map_or_else(
             || Err(Error::UnknownCompleter(addr)),
-            |sender| sender.send(update).map_err(|_| Error::ResultNotSet(addr)),
+            |sender| sender.send(response).map_err(|_| Error::ResultNotSet(addr)),
         )
     }
 
     /// Register a pending request for `addr`, returning the receiving half.
-    fn register(&self, addr: SocketAddr) -> oneshot::Receiver<WorkerUpdate> {
+    fn register(&self, addr: SocketAddr) -> oneshot::Receiver<Response> {
         let (sender, receiver) = oneshot::channel();
         if self
             .tasks
@@ -219,7 +234,7 @@ impl Job {
 
 /// Send `message` to `worker` and wait for its response, whichever of these
 /// happens first:
-/// - the worker replies (successfully, or its sender was dropped),
+/// - the worker replies (validly or not, or its sender was dropped),
 /// - the worker disconnects, i.e. `worker`'s outbound channel closes, or
 /// - `timeout` elapses, if set.
 ///
@@ -230,7 +245,7 @@ impl Job {
 async fn send_and_await(
     worker: Worker,
     message: CoordinatorMessage,
-    mut receiver: oneshot::Receiver<WorkerUpdate>,
+    mut receiver: oneshot::Receiver<Response>,
     timeout: Option<Duration>,
     tasks: TaskMap,
     job_id: Uuid,
@@ -252,7 +267,7 @@ async fn send_and_await(
 
     let result = tokio::select! {
         biased;
-        result = &mut receiver => result.map_err(Error::Receive),
+        result = &mut receiver => result.map_err(Error::Receive).flatten(),
         () = worker.sender().closed() => Err(Error::WorkerUnreachable(addr)),
         () = wait_deadline(timeout) => Err(Error::Timeout(addr)),
     };

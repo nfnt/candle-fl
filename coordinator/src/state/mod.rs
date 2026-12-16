@@ -58,6 +58,8 @@ pub enum Error {
     WorkerUnreachable(SocketAddr),
     #[error("worker \"{0}\" did not respond before the deadline")]
     Timeout(SocketAddr),
+    #[error("worker \"{addr}\" sent an invalid response: {reason}")]
+    InvalidResponse { addr: SocketAddr, reason: String },
     #[error("job \"{0}\" failed: every worker disconnected, errored, or timed out")]
     AllWorkersFailed(Uuid),
     #[error("no results to average")]
@@ -202,6 +204,25 @@ impl State {
             .get(&job_id)
             .ok_or(Error::UnknownJob(job_id))?
             .set_result(addr, update)
+    }
+
+    /// Fail a pending worker request because its response was invalid, so
+    /// that the job stops waiting for this worker.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error under the same conditions as `set_fit_result`.
+    pub fn reject_fit_result(
+        &self,
+        job_id: Uuid,
+        addr: SocketAddr,
+        reason: String,
+    ) -> Result<(), Error> {
+        self.lock()
+            .jobs
+            .get(&job_id)
+            .ok_or(Error::UnknownJob(job_id))?
+            .reject_result(addr, reason)
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
