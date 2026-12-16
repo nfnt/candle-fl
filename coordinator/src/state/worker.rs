@@ -1,4 +1,4 @@
-use std::{net::SocketAddr, sync::Arc};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use tokio::sync::{mpsc, watch};
 use uuid::Uuid;
@@ -56,5 +56,27 @@ impl Workers {
             .filter(|worker| !worker.sender.is_closed())
             .cloned()
             .collect()
+    }
+
+    /// Wait until every worker in `ids` is connected, but at most for
+    /// `grace`. After that, wait for as long as no worker is connected at
+    /// all.
+    pub async fn wait_for(&self, ids: &[Uuid], grace: Duration) {
+        fn is_connected(workers: &[Worker], id: Uuid) -> bool {
+            workers
+                .iter()
+                .any(|worker| worker.id == id && !worker.sender.is_closed())
+        }
+
+        // These can't fail, as 'self' keeps the sender alive.
+        let mut workers = self.0.subscribe();
+        let _ = tokio::time::timeout(
+            grace,
+            workers.wait_for(|workers| ids.iter().all(|id| is_connected(workers, *id))),
+        )
+        .await;
+        let _ = workers
+            .wait_for(|workers| workers.iter().any(|worker| !worker.sender.is_closed()))
+            .await;
     }
 }

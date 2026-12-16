@@ -33,6 +33,8 @@ pub enum Error {
     Candle(#[from] candle_core::Error),
     #[error("failed to serialize weights: {0}")]
     SafeTensor(#[from] safetensors::SafeTensorError),
+    #[error(transparent)]
+    Checkpoint(#[from] crate::checkpoint::Error),
 }
 
 /// One worker's contribution to a round's aggregate metrics.

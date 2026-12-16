@@ -61,6 +61,9 @@ message TrainResponse {
 
 // Sent once for the initial weights, as round 0, and for each completed round.
 // Rounds may be skipped for a client that doesn't keep up.
+//
+// This is also part of the coordinator's checkpoints, so changes have to be
+// compatible with those that are already stored.
 message RoundUpdate {
     string job_id = 1;
     uint64 round = 2;

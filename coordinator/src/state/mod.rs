@@ -76,8 +76,10 @@ pub enum Error {
     Timeout(Uuid),
     #[error("worker \"{worker_id}\" sent an invalid response: {reason}")]
     InvalidResponse { worker_id: Uuid, reason: String },
-    #[error("job \"{0}\" failed: every worker disconnected, errored, or timed out")]
+    #[error("job \"{0}\" failed: every worker errored or timed out")]
     AllWorkersFailed(Uuid),
+    #[error("job \"{0}\" lost the connection to its workers")]
+    WorkersDisconnected(Uuid),
 }
 
 /// The coordinator's shared state: connected workers and running jobs.
@@ -86,8 +88,9 @@ pub enum Error {
 /// around it is only ever held for synchronous bookkeeping, never across an
 /// `await`, so waiting on a slow worker doesn't block other callers.
 ///
-/// Everything is kept in memory: nothing survives a restart, and it can't be
-/// shared between multiple instances of the coordinator.
+/// This is local to a coordinator process: nothing here survives a restart or
+/// can be shared between multiple instances of the coordinator. What a job
+/// needs to continue after a restart is kept in a `crate::checkpoint`.
 ///
 /// # Examples
 ///
@@ -167,6 +170,19 @@ impl State {
     /// earlier connection.
     pub fn add_worker(&self, id: Uuid, addr: SocketAddr, sender: mpsc::Sender<CoordinatorMessage>) {
         self.workers.add(Worker::new(id, addr, sender));
+    }
+
+    /// The IDs of all connected workers.
+    #[must_use]
+    pub fn worker_ids(&self) -> Vec<Uuid> {
+        self.workers.connected().iter().map(Worker::id).collect()
+    }
+
+    /// Wait until every worker in `ids` is connected, but at most for
+    /// `grace`. After that, wait for as long as no worker is connected at
+    /// all.
+    pub async fn wait_for_workers(&self, ids: &[Uuid], grace: Duration) {
+        self.workers.wait_for(ids, grace).await;
     }
 
     /// Start a new job under `job_id`. Each of its rounds uses the workers
@@ -249,10 +265,6 @@ mod tests {
         receiver
     }
 
-    fn connected_ids(state: &State) -> Vec<Uuid> {
-        state.workers.connected().iter().map(Worker::id).collect()
-    }
-
     #[test]
     fn set_fit_result_unknown_job_errors() {
         let err = State::new()
@@ -326,12 +338,12 @@ mod tests {
         let (dead, live) = (Uuid::new_v4(), Uuid::new_v4());
 
         drop(add_worker(&state, dead));
-        assert!(connected_ids(&state).is_empty());
+        assert!(state.worker_ids().is_empty());
 
         // Keep the receiver alive: dropping it is what marks a worker as
         // disconnected.
         let _receiver = add_worker(&state, live);
-        assert_eq!(connected_ids(&state), vec![live]);
+        assert_eq!(state.worker_ids(), vec![live]);
     }
 
     #[test]
@@ -342,12 +354,54 @@ mod tests {
         let mut earlier = add_worker(&state, id);
         let _current = add_worker(&state, id);
 
-        assert_eq!(connected_ids(&state), vec![id]);
+        assert_eq!(state.worker_ids(), vec![id]);
         // The earlier connection's sender is gone, which ends its stream.
         assert!(matches!(
             earlier.try_recv(),
             Err(mpsc::error::TryRecvError::Disconnected)
         ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wait_for_workers_ends_once_all_are_connected() {
+        let state = State::new();
+        let ids = [Uuid::new_v4(), Uuid::new_v4()];
+        let grace = Duration::from_secs(60);
+        let start = tokio::time::Instant::now();
+
+        let connect = async {
+            let mut receivers = Vec::new();
+            for id in ids {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                receivers.push(add_worker(&state, id));
+            }
+            receivers
+        };
+        tokio::join!(state.wait_for_workers(&ids, grace), connect);
+
+        assert_eq!(start.elapsed(), Duration::from_secs(2));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wait_for_workers_continues_without_missing_workers() {
+        let state = State::new();
+        let grace = Duration::from_secs(60);
+        let start = tokio::time::Instant::now();
+
+        // With another worker, only wait for the grace period.
+        let receiver = add_worker(&state, Uuid::new_v4());
+        state.wait_for_workers(&[Uuid::new_v4()], grace).await;
+        assert_eq!(start.elapsed(), grace);
+        drop(receiver);
+
+        // Without any worker, wait until there is one.
+        let connect = async {
+            tokio::time::sleep(grace * 3).await;
+            add_worker(&state, Uuid::new_v4())
+        };
+        let missing = [Uuid::new_v4()];
+        tokio::join!(state.wait_for_workers(&missing, grace), connect);
+        assert_eq!(start.elapsed(), grace * 4);
     }
 
     #[tokio::test]

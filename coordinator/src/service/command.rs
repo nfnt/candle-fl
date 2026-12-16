@@ -46,7 +46,7 @@ impl<S: Strategy> Command for CommandService<S> {
         request: Request<AttachRequest>,
     ) -> Result<Response<TrainResponseStream>, Status> {
         let job_id = parse_job_id(request.get_ref().job_id.as_deref())?;
-        let updates = self.runner.attach(job_id).map_err(to_status)?;
+        let updates = self.runner.attach(job_id).await.map_err(to_status)?;
         Ok(Response::new(to_responses(updates)))
     }
 

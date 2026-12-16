@@ -137,7 +137,9 @@ impl Job {
     /// # Errors
     ///
     /// Returns an error if the job has no connected workers, or every worker
-    /// disconnects, errors, or times out during the round.
+    /// disconnects, errors, or times out during the round. If any of them
+    /// disconnected, this is `Error::WorkersDisconnected`: repeating the round
+    /// can succeed once they are connected again.
     pub async fn fit_round(
         &self,
         round_id: Uuid,
@@ -292,6 +294,7 @@ async fn collect_fit_results(
 ) -> Result<Vec<WorkerFitResult>, Error> {
     let mut succeeded = Vec::new();
     let mut failed = 0usize;
+    let mut disconnected = false;
 
     while let Some(outcome) = join_set.join_next().await {
         match outcome {
@@ -308,6 +311,7 @@ async fn collect_fit_results(
                     "worker did not complete the fit round"
                 );
                 failed += 1;
+                disconnected |= matches!(error, Error::WorkerUnreachable(_));
             }
             Err(join_error) => {
                 warn!(job_id = %job_id, %join_error, "worker task panicked during fit round");
@@ -317,7 +321,11 @@ async fn collect_fit_results(
     }
 
     if succeeded.is_empty() {
-        return Err(Error::AllWorkersFailed(job_id));
+        return Err(if disconnected {
+            Error::WorkersDisconnected(job_id)
+        } else {
+            Error::AllWorkersFailed(job_id)
+        });
     }
     if failed > 0 {
         warn!(
@@ -495,7 +503,7 @@ mod tests {
             .expect("must not hang");
 
         disconnect.await.unwrap();
-        assert!(matches!(result, Err(Error::AllWorkersFailed(id)) if id == job.id()));
+        assert!(matches!(result, Err(Error::WorkersDisconnected(id)) if id == job.id()));
     }
 
     #[tokio::test]

@@ -10,7 +10,8 @@ use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use crate::{
-    candlefl::{CoordinatorMessage, coordinator_message::Message},
+    candlefl::{CoordinatorMessage, RoundUpdate, coordinator_message::Message},
+    checkpoint::Checkpoint,
     state::{FitMetrics, Job, RequestId, State, WorkerUpdate},
     strategy::{Error, RoundMetrics, RoundResult, Strategy, WorkerMetrics},
 };
@@ -73,6 +74,8 @@ pub enum Step {
     /// With `tensor_map(value)` as weights, and `metrics(value)`.
     Return(f64),
     Fail,
+    /// As if every worker disconnected.
+    Disconnect,
     Panic,
 }
 
@@ -129,7 +132,7 @@ impl ScriptedStrategy {
 impl Strategy for ScriptedStrategy {
     async fn round(
         &self,
-        _job: &Job,
+        job: &Job,
         round_id: Uuid,
         weights: &HashMap<String, Tensor>,
     ) -> Result<RoundResult, Error> {
@@ -142,7 +145,27 @@ impl Strategy for ScriptedStrategy {
                 metrics: Self::metrics(value),
             }),
             Step::Fail => Err(Error::NoResults),
+            Step::Disconnect => Err(crate::state::Error::WorkersDisconnected(job.id()).into()),
             Step::Panic => panic!("ScriptedStrategy: intentional test panic"),
         }
+    }
+}
+
+/// A running job's checkpoint after round 1 of 3, with `tensor_map(1.0)` as
+/// weights.
+pub fn checkpoint() -> Checkpoint {
+    let job_id = Uuid::new_v4();
+    Checkpoint {
+        job_id,
+        num_rounds: 3,
+        latest: Arc::new(RoundUpdate {
+            job_id: job_id.to_string(),
+            round: 1,
+            weights: safetensors::serialize(tensor_map(1.0), None).unwrap(),
+            metrics: Some(ScriptedStrategy::metrics(1.0).into()),
+        }),
+        next_round_id: Uuid::new_v4(),
+        worker_ids: vec![Uuid::new_v4()],
+        end: None,
     }
 }
