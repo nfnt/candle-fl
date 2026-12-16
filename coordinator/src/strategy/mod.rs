@@ -28,6 +28,7 @@ pub enum Error {
 /// One worker's contribution to a round's aggregate metrics.
 #[derive(Clone, Debug)]
 pub struct WorkerMetrics {
+    pub worker_id: Uuid,
     pub addr: SocketAddr,
     pub metrics: FitMetrics,
 }

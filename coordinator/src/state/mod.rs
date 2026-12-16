@@ -12,7 +12,10 @@ use uuid::Uuid;
 
 pub use job::Job;
 
-use crate::{candlefl::CoordinatorMessage, state::worker::Worker};
+use crate::{
+    candlefl::CoordinatorMessage,
+    state::worker::{Worker, Workers},
+};
 
 mod job;
 mod worker;
@@ -38,8 +41,17 @@ pub struct WorkerUpdate {
 /// One worker's update from a round of training.
 #[derive(Debug)]
 pub struct WorkerFitResult {
+    pub worker_id: Uuid,
     pub addr: SocketAddr,
     pub update: WorkerUpdate,
+}
+
+/// Identifies a request to a worker, and so also the response to it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RequestId {
+    pub job_id: Uuid,
+    pub round_id: Uuid,
+    pub worker_id: Uuid,
 }
 
 #[derive(Debug, Error)]
@@ -49,19 +61,21 @@ pub enum Error {
     #[error("job \"{0}\" has no connected workers")]
     NoWorkers(Uuid),
     #[error("failed to set result for worker \"{0}\"")]
-    ResultNotSet(SocketAddr),
+    ResultNotSet(Uuid),
     #[error("unknown completer for worker \"{0}\"")]
-    UnknownCompleter(SocketAddr),
+    UnknownCompleter(Uuid),
+    #[error("worker \"{}\" responded to round \"{}\", which isn't the current one", .0.worker_id, .0.round_id)]
+    StaleRound(RequestId),
     #[error("failed to receive worker response: {0}")]
     Receive(#[from] oneshot::error::RecvError),
     #[error("tensor operation failed: {0}")]
     Candle(#[from] candle_core::Error),
     #[error("worker \"{0}\" is unreachable")]
-    WorkerUnreachable(SocketAddr),
+    WorkerUnreachable(Uuid),
     #[error("worker \"{0}\" did not respond before the deadline")]
-    Timeout(SocketAddr),
-    #[error("worker \"{addr}\" sent an invalid response: {reason}")]
-    InvalidResponse { addr: SocketAddr, reason: String },
+    Timeout(Uuid),
+    #[error("worker \"{worker_id}\" sent an invalid response: {reason}")]
+    InvalidResponse { worker_id: Uuid, reason: String },
     #[error("job \"{0}\" failed: every worker disconnected, errored, or timed out")]
     AllWorkersFailed(Uuid),
 }
@@ -87,31 +101,34 @@ pub enum Error {
 /// use std::collections::HashMap;
 ///
 /// use candle_core::{Device, Tensor};
-/// use coordinator::state::{State, WorkerUpdate};
+/// use coordinator::state::{RequestId, State, WorkerUpdate};
 /// use tokio::sync::mpsc;
+/// use uuid::Uuid;
 ///
 /// let state = State::new();
 ///
 /// let (sender, mut receiver) = mpsc::channel(4);
 /// let addr = "127.0.0.1:1".parse().unwrap();
-/// state.add_worker(addr, sender);
+/// let worker_id = Uuid::new_v4();
+/// state.add_worker(worker_id, addr, sender);
 ///
-/// let job = state.add_job(uuid::Uuid::new_v4());
+/// let job = state.add_job(Uuid::new_v4());
+/// let round_id = Uuid::new_v4();
 ///
 /// // Answer the coordinator's request for this worker's initial weights.
 /// let responder = {
 ///     let state = state.clone();
-///     let job_id = job.id();
+///     let request = RequestId { job_id: job.id(), round_id, worker_id };
 ///     tokio::spawn(async move {
 ///         receiver.recv().await.expect("a WeightsRequest");
 ///         let mut weights = HashMap::new();
 ///         weights.insert("a".to_string(), Tensor::new(vec![1.0, 1.0], &Device::Cpu)?);
 ///         let update = WorkerUpdate { weights, metrics: None };
-///         state.set_fit_result(job_id, addr, update)
+///         state.set_fit_result(request, update)
 ///     })
 /// };
 ///
-/// let weights = job.get_weights().await?;
+/// let weights = job.get_weights(round_id).await?;
 /// responder.await??;
 ///
 /// assert_eq!(weights.get("a").unwrap().to_vec1::<f64>()?, vec![1.0, 1.0]);
@@ -120,23 +137,9 @@ pub enum Error {
 /// ```
 #[derive(Clone)]
 pub struct State {
-    inner: Arc<Mutex<Inner>>,
+    workers: Workers,
+    jobs: Arc<Mutex<HashMap<Uuid, Arc<Job>>>>,
     deadline: Option<Duration>,
-}
-
-#[derive(Default)]
-struct Inner {
-    workers: Vec<Worker>,
-    jobs: HashMap<Uuid, Arc<Job>>,
-}
-
-impl Inner {
-    /// Drop any worker whose outbound channel has already closed, so a
-    /// worker that disconnected doesn't keep being included in every future
-    /// job.
-    fn prune_disconnected(&mut self) {
-        self.workers.retain(|worker| !worker.sender().is_closed());
-    }
 }
 
 impl State {
@@ -154,55 +157,45 @@ impl State {
     #[must_use]
     pub fn with_deadline(deadline: Option<Duration>) -> Self {
         Self {
-            inner: Arc::default(),
+            workers: Workers::new(),
+            jobs: Arc::default(),
             deadline,
         }
     }
 
-    pub fn add_worker(&self, addr: SocketAddr, sender: mpsc::Sender<CoordinatorMessage>) {
-        let mut inner = self.lock();
-        inner.prune_disconnected();
-        inner.workers.push(Worker::new(addr, sender));
+    /// Add a connected worker. If it was connected before, this replaces its
+    /// earlier connection.
+    pub fn add_worker(&self, id: Uuid, addr: SocketAddr, sender: mpsc::Sender<CoordinatorMessage>) {
+        self.workers.add(Worker::new(id, addr, sender));
     }
 
-    /// Start a new job under `job_id`, snapshotting the currently connected
-    /// workers.
+    /// Start a new job under `job_id`. Each of its rounds uses the workers
+    /// that are connected when the round starts.
     ///
     /// Call `remove_job` once done with it, regardless of whether it
     /// succeeded or failed -- otherwise it leaks for the lifetime of the
     /// coordinator process.
     #[must_use]
     pub fn add_job(&self, job_id: Uuid) -> Arc<Job> {
-        let mut inner = self.lock();
-        inner.prune_disconnected();
-        let job = Arc::new(Job::new(job_id, inner.workers.clone(), self.deadline));
-        inner.jobs.insert(job_id, Arc::clone(&job));
+        let job = Arc::new(Job::new(job_id, self.workers.clone(), self.deadline));
+        self.lock().insert(job_id, Arc::clone(&job));
         job
     }
 
     /// Stop tracking a job, so that responses to it are rejected from now on.
     pub fn remove_job(&self, job_id: Uuid) {
-        self.lock().jobs.remove(&job_id);
+        self.lock().remove(&job_id);
     }
 
     /// Complete a pending worker request with its response.
     ///
     /// # Errors
     ///
-    /// Returns an error if the job is unknown, nothing is pending for
-    /// `addr` (e.g. the coordinator already gave up on it), or the pending
-    /// request was already completed or dropped.
-    pub fn set_fit_result(
-        &self,
-        job_id: Uuid,
-        addr: SocketAddr,
-        update: WorkerUpdate,
-    ) -> Result<(), Error> {
-        self.lock()
-            .jobs
-            .get(&job_id)
-            .ok_or(Error::UnknownJob(job_id))?
-            .set_result(addr, update)
+    /// Returns an error if the job is unknown, nothing is pending for the
+    /// worker (e.g. the coordinator already gave up on it), a different
+    /// round is pending for it, or the pending request was already dropped.
+    pub fn set_fit_result(&self, request: RequestId, update: WorkerUpdate) -> Result<(), Error> {
+        self.job(request.job_id)?.set_result(request, update)
     }
 
     /// Fail a pending worker request because its response was invalid, so
@@ -211,21 +204,19 @@ impl State {
     /// # Errors
     ///
     /// Returns an error under the same conditions as `set_fit_result`.
-    pub fn reject_fit_result(
-        &self,
-        job_id: Uuid,
-        addr: SocketAddr,
-        reason: String,
-    ) -> Result<(), Error> {
-        self.lock()
-            .jobs
-            .get(&job_id)
-            .ok_or(Error::UnknownJob(job_id))?
-            .reject_result(addr, reason)
+    pub fn reject_fit_result(&self, request: RequestId, reason: String) -> Result<(), Error> {
+        self.job(request.job_id)?.reject_result(request, reason)
     }
 
-    fn lock(&self) -> MutexGuard<'_, Inner> {
-        self.inner.lock().expect("state lock")
+    fn job(&self, job_id: Uuid) -> Result<Arc<Job>, Error> {
+        self.lock()
+            .get(&job_id)
+            .cloned()
+            .ok_or(Error::UnknownJob(job_id))
+    }
+
+    fn lock(&self) -> MutexGuard<'_, HashMap<Uuid, Arc<Job>>> {
+        self.jobs.lock().expect("jobs lock")
     }
 }
 
@@ -242,45 +233,59 @@ mod tests {
     use tokio::sync::mpsc;
 
     use super::*;
-    use crate::test_util::worker_update;
+    use crate::test_util::{request_id, worker_update};
 
-    #[tokio::test]
-    async fn set_fit_result_unknown_job_errors() {
-        let state = State::new();
-        let addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
+    fn unknown_request(job_id: Uuid) -> RequestId {
+        RequestId {
+            job_id,
+            round_id: Uuid::new_v4(),
+            worker_id: Uuid::new_v4(),
+        }
+    }
 
-        let err = state
-            .set_fit_result(Uuid::new_v4(), addr, worker_update(1.0))
+    fn add_worker(state: &State, id: Uuid) -> mpsc::Receiver<CoordinatorMessage> {
+        let (sender, receiver) = mpsc::channel(4);
+        state.add_worker(id, "127.0.0.1:1".parse().unwrap(), sender);
+        receiver
+    }
+
+    fn connected_ids(state: &State) -> Vec<Uuid> {
+        state.workers.connected().iter().map(Worker::id).collect()
+    }
+
+    #[test]
+    fn set_fit_result_unknown_job_errors() {
+        let err = State::new()
+            .set_fit_result(unknown_request(Uuid::new_v4()), worker_update(1.0))
             .unwrap_err();
 
         assert!(matches!(err, Error::UnknownJob(_)));
     }
 
-    #[tokio::test]
-    async fn set_fit_result_unknown_completer_errors() {
+    #[test]
+    fn set_fit_result_unknown_completer_errors() {
         let state = State::new();
-        let addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
 
-        // A job exists, but nothing is pending for this address (no worker
-        // was ever asked to respond).
+        // A job exists, but nothing is pending for this worker.
         let job = state.add_job(Uuid::new_v4());
+        let request = unknown_request(job.id());
 
         let err = state
-            .set_fit_result(job.id(), addr, worker_update(1.0))
+            .set_fit_result(request, worker_update(1.0))
             .unwrap_err();
 
-        assert!(matches!(err, Error::UnknownCompleter(a) if a == addr));
+        assert!(matches!(err, Error::UnknownCompleter(id) if id == request.worker_id));
     }
 
-    #[tokio::test]
-    async fn remove_job_makes_it_unknown() {
+    #[test]
+    fn remove_job_makes_it_unknown() {
         let state = State::new();
         let job = state.add_job(Uuid::new_v4());
 
         state.remove_job(job.id());
 
         let err = state
-            .set_fit_result(job.id(), "127.0.0.1:1".parse().unwrap(), worker_update(1.0))
+            .set_fit_result(unknown_request(job.id()), worker_update(1.0))
             .unwrap_err();
         assert!(matches!(err, Error::UnknownJob(id) if id == job.id()));
     }
@@ -288,96 +293,82 @@ mod tests {
     #[tokio::test]
     async fn get_weights_end_to_end() {
         let state = State::new();
-
-        let (sender, mut receiver) = mpsc::channel(4);
-        let addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
-        state.add_worker(addr, sender);
-
+        let worker_id = Uuid::new_v4();
+        let mut receiver = add_worker(&state, worker_id);
         let job = state.add_job(Uuid::new_v4());
 
-        let responder = tokio::spawn({
-            let state = state.clone();
-            let job_id = job.id();
-            async move {
-                let message = receiver.recv().await.expect("a WeightsRequest");
-                assert!(matches!(
-                    message.message,
-                    Some(crate::candlefl::coordinator_message::Message::WeightsRequest(_))
-                ));
-                state
-                    .set_fit_result(job_id, addr, worker_update(1.0))
-                    .unwrap();
-            }
-        });
+        let responder = async {
+            let message = receiver.recv().await.expect("a WeightsRequest");
+            assert!(matches!(
+                message.message,
+                Some(crate::candlefl::coordinator_message::Message::WeightsRequest(_))
+            ));
+            state
+                .set_fit_result(request_id(&message, worker_id), worker_update(1.0))
+                .unwrap();
+        };
 
-        let weights = tokio::time::timeout(Duration::from_secs(5), job.get_weights())
-            .await
-            .expect("must not hang")
-            .unwrap();
-        responder.await.unwrap();
+        let (weights, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(job.get_weights(Uuid::new_v4()), responder)
+        })
+        .await
+        .expect("must not hang");
 
         assert_eq!(
-            weights.get("a").unwrap().to_vec1::<f64>().unwrap(),
+            weights.unwrap()["a"].to_vec1::<f64>().unwrap(),
             vec![1.0, 1.0]
         );
     }
 
     #[test]
-    fn add_worker_prunes_disconnected_workers() {
+    fn disconnected_workers_are_not_listed() {
         let state = State::new();
+        let (dead, live) = (Uuid::new_v4(), Uuid::new_v4());
 
-        let (dead_sender, dead_receiver) = mpsc::channel(1);
-        drop(dead_receiver);
-        state.add_worker("127.0.0.1:1".parse().unwrap(), dead_sender);
+        drop(add_worker(&state, dead));
+        assert!(connected_ids(&state).is_empty());
 
         // Keep the receiver alive: dropping it is what marks a worker as
         // disconnected.
-        let (live_sender, _live_receiver) = mpsc::channel(1);
-        let live_addr: SocketAddr = "127.0.0.1:2".parse().unwrap();
-        state.add_worker(live_addr, live_sender);
+        let _receiver = add_worker(&state, live);
+        assert_eq!(connected_ids(&state), vec![live]);
+    }
 
-        let addrs: Vec<_> = state.lock().workers.iter().map(Worker::addr).collect();
-        assert_eq!(addrs, vec![live_addr]);
+    #[test]
+    fn a_reconnecting_worker_replaces_its_earlier_connection() {
+        let state = State::new();
+        let id = Uuid::new_v4();
+
+        let mut earlier = add_worker(&state, id);
+        let _current = add_worker(&state, id);
+
+        assert_eq!(connected_ids(&state), vec![id]);
+        // The earlier connection's sender is gone, which ends its stream.
+        assert!(matches!(
+            earlier.try_recv(),
+            Err(mpsc::error::TryRecvError::Disconnected)
+        ));
     }
 
     #[tokio::test]
-    async fn add_job_prunes_disconnected_workers_from_the_snapshot() {
+    async fn a_job_uses_workers_that_connect_after_it_was_added() {
         let state = State::new();
-
-        let (dead_sender, dead_receiver) = mpsc::channel::<CoordinatorMessage>(1);
-        drop(dead_receiver);
-        let dead_addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
-        state.add_worker(dead_addr, dead_sender);
-
-        let (live_sender, mut live_receiver) = mpsc::channel(4);
-        let live_addr: SocketAddr = "127.0.0.1:2".parse().unwrap();
-        state.add_worker(live_addr, live_sender);
-
         let job = state.add_job(Uuid::new_v4());
+        let worker_id = Uuid::new_v4();
+        let mut receiver = add_worker(&state, worker_id);
 
-        // If the dead worker were still first in the snapshot,
-        // 'get_weights' would target it and fail with
-        // 'WorkerUnreachable' instead of ever reaching the live one.
-        let responder = tokio::spawn({
-            let state = state.clone();
-            let job_id = job.id();
-            async move {
-                live_receiver.recv().await.expect("a WeightsRequest");
-                state
-                    .set_fit_result(job_id, live_addr, worker_update(1.0))
-                    .unwrap();
-            }
-        });
+        let responder = async {
+            let message = receiver.recv().await.expect("a WeightsRequest");
+            state
+                .set_fit_result(request_id(&message, worker_id), worker_update(1.0))
+                .unwrap();
+        };
 
-        let weights = tokio::time::timeout(Duration::from_secs(5), job.get_weights())
-            .await
-            .expect("must not hang")
-            .unwrap();
-        responder.await.unwrap();
-
-        assert_eq!(
-            weights.get("a").unwrap().to_vec1::<f64>().unwrap(),
-            vec![1.0, 1.0]
-        );
+        let (weights, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(job.get_weights(Uuid::new_v4()), responder)
+        })
+        .await
+        .expect("must not hang");
+        assert!(weights.is_ok());
     }
 }

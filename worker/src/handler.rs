@@ -4,9 +4,13 @@ use safetensors::{SafeTensorError, SafeTensors};
 use thiserror::Error;
 use tokio::task;
 use tracing::debug;
+use uuid::Uuid;
 
 use crate::{
-    candlefl::{self, FitResponse, WeightsResponse, WorkerMessage, worker_message},
+    candlefl::{
+        self, FitRequest, FitResponse, WeightsRequest, WeightsResponse, WorkerMessage,
+        worker_message,
+    },
     ml::Trainer,
 };
 
@@ -37,9 +41,11 @@ pub enum Error {
 pub async fn handle_weights_request<T: Trainer>(
     trainer: T,
     dev: Device,
-    job_id: String,
+    worker_id: Uuid,
+    request: WeightsRequest,
 ) -> Result<WorkerMessage, Error> {
-    debug!(job_id, "handling WeightsRequest");
+    let WeightsRequest { job_id, round_id } = request;
+    debug!(job_id, round_id, "handling WeightsRequest");
 
     let varmap = task::spawn_blocking(move || trainer.prepare_weights(&dev))
         .await
@@ -51,19 +57,21 @@ pub async fn handle_weights_request<T: Trainer>(
         message: Some(worker_message::Message::WeightsResponse(WeightsResponse {
             job_id,
             weights,
+            round_id,
+            worker_id: worker_id.into(),
         })),
     })
 }
 
 /// Build the `FitResponse` for a `FitRequest`: train on local data starting
-/// from `weights`, then serialize the result.
+/// from its weights, then serialize the result.
 ///
 /// Offloads training to a blocking-pool thread, since it isn't async-aware
 /// work.
 ///
 /// # Errors
 ///
-/// Returns an error if `weights` fails to deserialize, `trainer` fails to
+/// Returns an error if the weights fail to deserialize, `trainer` fails to
 /// train, or the resulting weights fail to serialize.
 ///
 /// # Panics
@@ -72,10 +80,15 @@ pub async fn handle_weights_request<T: Trainer>(
 pub async fn handle_fit_request<T: Trainer>(
     trainer: T,
     dev: Device,
-    job_id: String,
-    weights: Vec<u8>,
+    worker_id: Uuid,
+    request: FitRequest,
 ) -> Result<WorkerMessage, Error> {
-    debug!(job_id, "handling FitRequest");
+    let FitRequest {
+        job_id,
+        round_id,
+        weights,
+    } = request;
+    debug!(job_id, round_id, "handling FitRequest");
 
     let (varmap, metrics) = task::spawn_blocking(move || {
         let weights = deserialize(&weights)?;
@@ -94,6 +107,8 @@ pub async fn handle_fit_request<T: Trainer>(
                 loss: metrics.loss,
                 num_examples: metrics.num_examples,
             }),
+            round_id,
+            worker_id: worker_id.into(),
         })),
     })
 }
@@ -135,6 +150,8 @@ mod tests {
     use super::*;
     use crate::ml::FitMetrics;
 
+    const WORKER_ID: Uuid = Uuid::from_u128(1);
+
     /// A fixed, recognizable metrics value `StubTrainer::train` returns, so
     /// tests can assert it made it all the way into the `FitResponse`.
     const STUB_METRICS: FitMetrics = FitMetrics {
@@ -151,6 +168,21 @@ mod tests {
         );
         drop(data);
         varmap
+    }
+
+    fn weights_request(job_id: &str) -> WeightsRequest {
+        WeightsRequest {
+            job_id: job_id.to_string(),
+            round_id: "round".to_string(),
+        }
+    }
+
+    fn fit_request(job_id: &str, weights: Vec<u8>) -> FitRequest {
+        FitRequest {
+            job_id: job_id.to_string(),
+            weights,
+            round_id: "round".to_string(),
+        }
     }
 
     /// A trainer that doesn't touch the network or a real dataset: it
@@ -220,15 +252,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn handle_weights_request_echoes_job_id_and_the_trainer_s_weights() {
-        let message = handle_weights_request(StubTrainer, Device::Cpu, "job-1".to_string())
-            .await
-            .unwrap();
+    async fn handle_weights_request_echoes_the_ids_and_the_trainer_s_weights() {
+        let message = handle_weights_request(
+            StubTrainer,
+            Device::Cpu,
+            WORKER_ID,
+            weights_request("job-1"),
+        )
+        .await
+        .unwrap();
 
         let Some(worker_message::Message::WeightsResponse(resp)) = message.message else {
             panic!("expected a WeightsResponse variant, got {message:?}");
         };
         assert_eq!(resp.job_id, "job-1");
+        assert_eq!(resp.round_id, "round");
+        assert_eq!(resp.worker_id, WORKER_ID.to_string());
 
         let tensors = deserialize(&resp.weights).unwrap();
         let tensor = tensors.tensor("a").unwrap().load(&Device::Cpu).unwrap();
@@ -236,17 +275,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn handle_fit_request_echoes_job_id_and_the_trainer_s_output() {
+    async fn handle_fit_request_echoes_the_ids_and_the_trainer_s_output() {
         let incoming = serialize(&varmap_with("a", vec![1.0, 1.0])).unwrap();
 
-        let message = handle_fit_request(StubTrainer, Device::Cpu, "job-2".to_string(), incoming)
-            .await
-            .unwrap();
+        let message = handle_fit_request(
+            StubTrainer,
+            Device::Cpu,
+            WORKER_ID,
+            fit_request("job-2", incoming),
+        )
+        .await
+        .unwrap();
 
         let Some(worker_message::Message::FitResponse(resp)) = message.message else {
             panic!("expected a FitResponse variant, got {message:?}");
         };
         assert_eq!(resp.job_id, "job-2");
+        assert_eq!(resp.round_id, "round");
+        assert_eq!(resp.worker_id, WORKER_ID.to_string());
 
         let tensors = deserialize(&resp.weights).unwrap();
         let tensor = tensors.tensor("a").unwrap().load(&Device::Cpu).unwrap();
@@ -260,9 +306,14 @@ mod tests {
 
     #[tokio::test]
     async fn handle_weights_request_propagates_trainer_errors() {
-        let err = handle_weights_request(FailingTrainer, Device::Cpu, "job-3".to_string())
-            .await
-            .unwrap_err();
+        let err = handle_weights_request(
+            FailingTrainer,
+            Device::Cpu,
+            WORKER_ID,
+            weights_request("job-3"),
+        )
+        .await
+        .unwrap_err();
 
         assert!(matches!(err, Error::Candle(_)));
     }
@@ -271,9 +322,14 @@ mod tests {
     async fn handle_fit_request_propagates_trainer_errors() {
         let incoming = serialize(&VarMap::new()).unwrap();
 
-        let err = handle_fit_request(FailingTrainer, Device::Cpu, "job-4".to_string(), incoming)
-            .await
-            .unwrap_err();
+        let err = handle_fit_request(
+            FailingTrainer,
+            Device::Cpu,
+            WORKER_ID,
+            fit_request("job-4", incoming),
+        )
+        .await
+        .unwrap_err();
 
         assert!(matches!(err, Error::Candle(_)));
     }
@@ -283,8 +339,8 @@ mod tests {
         let err = handle_fit_request(
             StubTrainer,
             Device::Cpu,
-            "job-5".to_string(),
-            b"not safetensors".to_vec(),
+            WORKER_ID,
+            fit_request("job-5", b"not safetensors".to_vec()),
         )
         .await
         .unwrap_err();

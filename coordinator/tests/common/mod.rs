@@ -8,9 +8,10 @@ use std::net::SocketAddr;
 use candle_core::{Device, Tensor};
 use coordinator::{
     candlefl::{
-        FitMetrics, FitResponse, WeightsResponse, WorkerMessage, command_server::CommandServer,
-        coordinator_message, publisher_client::PublisherClient, publisher_server::PublisherServer,
-        subscriber_client::SubscriberClient, subscriber_server::SubscriberServer, worker_message,
+        FitMetrics, FitResponse, SubscribeRequest, WeightsResponse, WorkerMessage,
+        command_server::CommandServer, coordinator_message, publisher_client::PublisherClient,
+        publisher_server::PublisherServer, subscriber_client::SubscriberClient,
+        subscriber_server::SubscriberServer, worker_message,
     },
     service::{CommandService, PublisherService, SubscriberService},
     state::State,
@@ -19,6 +20,7 @@ use coordinator::{
 use tokio::{net::TcpListener, task::JoinHandle};
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::transport::{Channel, Server};
+use uuid::Uuid;
 
 /// A coordinator running the real `Command`/`Publisher`/`Subscriber`
 /// services on a real (loopback) socket, so tests exercise the full gRPC
@@ -129,8 +131,11 @@ impl FakeWorker {
             .await
             .expect("connect to the test coordinator");
 
+        let worker_id = Uuid::new_v4().to_string();
         let mut stream = SubscriberClient::new(channel.clone())
-            .subscribe(())
+            .subscribe(SubscribeRequest {
+                worker_id: worker_id.clone(),
+            })
             .await
             .expect("subscribe")
             .into_inner();
@@ -158,12 +163,16 @@ impl FakeWorker {
                     coordinator_message::Message::WeightsRequest(req) => WorkerMessage {
                         message: Some(worker_message::Message::WeightsResponse(WeightsResponse {
                             job_id: req.job_id,
+                            round_id: req.round_id,
+                            worker_id: worker_id.clone(),
                             weights: bytes,
                         })),
                     },
                     coordinator_message::Message::FitRequest(req) => WorkerMessage {
                         message: Some(worker_message::Message::FitResponse(FitResponse {
                             job_id: req.job_id,
+                            round_id: req.round_id,
+                            worker_id: worker_id.clone(),
                             weights: bytes,
                             metrics: metrics
                                 .map(|(loss, num_examples)| FitMetrics { loss, num_examples }),

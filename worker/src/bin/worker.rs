@@ -4,9 +4,11 @@ use clap::Parser;
 use tokio::task;
 use tonic::transport::{Channel, Uri};
 use tracing::{debug, info};
+use uuid::Uuid;
 use worker::{
     candlefl::{
-        self, WorkerMessage, publisher_client::PublisherClient, subscriber_client::SubscriberClient,
+        self, SubscribeRequest, WorkerMessage, publisher_client::PublisherClient,
+        subscriber_client::SubscriberClient,
     },
     handler::{handle_fit_request, handle_weights_request},
     ml::FashionMnistTrainer,
@@ -39,12 +41,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .keep_alive_while_idle(true)
         .connect()
         .await?;
+    let worker_id = Uuid::new_v4();
     let mut stream = SubscriberClient::new(channel.clone())
-        .subscribe(())
+        .subscribe(SubscribeRequest {
+            worker_id: worker_id.into(),
+        })
         .await?
         .into_inner();
 
-    info!(%uri, "connected to coordinator");
+    info!(%uri, %worker_id, "connected to coordinator");
 
     let dev = select_device()?;
 
@@ -68,10 +73,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
                 let channel = channel.clone();
                 let dev = dev.clone();
-                let job_id = weights_request.job_id;
+                let job_id = weights_request.job_id.clone();
 
                 task::spawn(async move {
-                    match handle_weights_request(FashionMnistTrainer, dev, job_id.clone()).await {
+                    match handle_weights_request(
+                        FashionMnistTrainer,
+                        dev,
+                        worker_id,
+                        weights_request,
+                    )
+                    .await
+                    {
                         Ok(message) => send(channel, message, &job_id, "WeightsResponse").await,
                         Err(e) => debug!(%job_id, "failed to prepare model: {}", e),
                     }
@@ -82,12 +94,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
                 let channel = channel.clone();
                 let dev = dev.clone();
-                let job_id = fit_request.job_id;
-                let weights = fit_request.weights;
+                let job_id = fit_request.job_id.clone();
 
                 task::spawn(async move {
-                    match handle_fit_request(FashionMnistTrainer, dev, job_id.clone(), weights)
-                        .await
+                    match handle_fit_request(FashionMnistTrainer, dev, worker_id, fit_request).await
                     {
                         Ok(message) => send(channel, message, &job_id, "FitResponse").await,
                         Err(e) => debug!(%job_id, "failed to train model: {}", e),

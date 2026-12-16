@@ -70,8 +70,3 @@ $ cargo test --workspace --doc                          # doc tests
   See the module doc on `coordinator::state::job` for what the coordinator
   *does* detect (disconnects, half-open connections) and why a fixed timeout
   isn't used as a substitute.
-- `coordinator::state::job::Job::set_result` documents a narrow residual
-  race: a worker's response arriving right as the coordinator moves on to
-  the next round can, in rare timing, resolve the wrong round. Closing
-  that gap needs a round/request token in the protocol, not more
-  bookkeeping.

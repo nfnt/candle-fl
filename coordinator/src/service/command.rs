@@ -73,6 +73,7 @@ fn to_metrics(metrics: RoundMetrics) -> candlefl::RoundMetrics {
             .workers
             .into_iter()
             .map(|worker| candlefl::WorkerMetrics {
+                worker_id: worker.worker_id.to_string(),
                 address: worker.addr.to_string(),
                 loss: worker.metrics.loss,
                 num_examples: worker.metrics.num_examples,
@@ -122,6 +123,7 @@ mod tests {
                     loss,
                     num_examples: round * 10,
                     workers: vec![WorkerMetrics {
+                        worker_id: uuid::Uuid::nil(),
                         addr: "127.0.0.1:1".parse().unwrap(),
                         metrics: FitMetrics {
                             loss,

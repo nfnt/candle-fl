@@ -127,7 +127,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        state::{Job, WorkerUpdate},
+        state::{Job, RequestId, WorkerUpdate},
         test_util::tensor_map,
     };
 
@@ -361,8 +361,11 @@ mod tests {
 
         let err = state
             .set_fit_result(
-                job_id,
-                "127.0.0.1:1".parse().unwrap(),
+                RequestId {
+                    job_id,
+                    round_id: Uuid::new_v4(),
+                    worker_id: Uuid::new_v4(),
+                },
                 WorkerUpdate {
                     weights: HashMap::new(),
                     metrics: None,

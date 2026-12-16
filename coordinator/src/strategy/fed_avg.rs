@@ -40,35 +40,42 @@ impl Strategy for FedAvg {
     /// use candle_core::{Device, Tensor};
     /// use coordinator::{
     ///     candlefl::coordinator_message,
-    ///     state::{State, WorkerUpdate},
+    ///     state::{RequestId, State, WorkerUpdate},
     ///     strategy::{FedAvg, Strategy},
     /// };
     /// use tokio::sync::mpsc;
+    /// use uuid::Uuid;
     ///
     /// let state = State::new();
     ///
     /// let (sender, mut receiver) = mpsc::channel(4);
     /// let addr = "127.0.0.1:1".parse().unwrap();
-    /// state.add_worker(addr, sender);
+    /// let worker_id = Uuid::new_v4();
+    /// state.add_worker(worker_id, addr, sender);
     ///
     /// // In a real coordinator, 'Runner' creates and removes the job around
     /// // a strategy's 'fit' call; here there's no 'Runner' involved, so the
     /// // example does that itself.
-    /// let job = state.add_job(uuid::Uuid::new_v4());
+    /// let job = state.add_job(Uuid::new_v4());
     ///
     /// let responder = {
     ///     let state = state.clone();
     ///     let job_id = job.id();
     ///     tokio::spawn(async move {
     ///         let message = receiver.recv().await.expect("a WeightsRequest");
-    ///         assert!(matches!(
-    ///             message.message,
-    ///             Some(coordinator_message::Message::WeightsRequest(_))
-    ///         ));
+    ///         let Some(coordinator_message::Message::WeightsRequest(request)) = message.message
+    ///         else {
+    ///             panic!("expected a WeightsRequest");
+    ///         };
+    ///         let request = RequestId {
+    ///             job_id,
+    ///             round_id: request.round_id.parse().unwrap(),
+    ///             worker_id,
+    ///         };
     ///         let mut weights = HashMap::new();
     ///         weights.insert("a".to_string(), Tensor::new(vec![1.0, 1.0], &Device::Cpu)?);
     ///         let update = WorkerUpdate { weights, metrics: None };
-    ///         state.set_fit_result(job_id, addr, update)
+    ///         state.set_fit_result(request, update)
     ///     })
     /// };
     ///
@@ -91,7 +98,7 @@ impl Strategy for FedAvg {
         num_rounds: u64,
         updates: mpsc::Sender<RoundUpdate>,
     ) -> Result<(), Error> {
-        let mut weights = job.get_weights().await?;
+        let mut weights = job.get_weights(Uuid::new_v4()).await?;
 
         if num_rounds == 0 {
             send_update(&updates, job.id(), 0, weights, None).await;
@@ -100,7 +107,7 @@ impl Strategy for FedAvg {
 
         for round in 1..=num_rounds {
             info!(job_id = %job.id(), "starting round {round}");
-            let mut results = job.fit_round(&weights).await?;
+            let mut results = job.fit_round(Uuid::new_v4(), &weights).await?;
             skip_mismatched(job.id(), &weights, &mut results);
 
             let metrics = round_metrics(&results);
@@ -184,6 +191,7 @@ fn round_metrics(results: &[WorkerFitResult]) -> RoundMetrics {
         .iter()
         .filter_map(|result| {
             result.update.metrics.map(|metrics| WorkerMetrics {
+                worker_id: result.worker_id,
                 addr: result.addr,
                 metrics,
             })
@@ -271,13 +279,13 @@ mod tests {
 
     use super::*;
     use crate::{
-        candlefl::{CoordinatorMessage, coordinator_message::Message},
         state::{FitMetrics, State, WorkerFitResult, WorkerUpdate},
-        test_util::{tensor_map, worker_update},
+        test_util::{request_id, tensor_map, worker_update},
     };
 
     fn worker_fit_result(addr: &str, value: f64, metrics: Option<FitMetrics>) -> WorkerFitResult {
         WorkerFitResult {
+            worker_id: Uuid::new_v4(),
             addr: addr.parse().unwrap(),
             update: WorkerUpdate {
                 weights: tensor_map(value),
@@ -289,6 +297,7 @@ mod tests {
     /// A result without metrics, holding exactly the given parameters.
     fn result_with(addr: &str, weights: Vec<(&str, Tensor)>) -> WorkerFitResult {
         WorkerFitResult {
+            worker_id: Uuid::new_v4(),
             addr: addr.parse().unwrap(),
             update: WorkerUpdate {
                 weights: weights
@@ -541,14 +550,6 @@ mod tests {
         }
     }
 
-    fn job_id_of(message: &CoordinatorMessage) -> Uuid {
-        match &message.message {
-            Some(Message::WeightsRequest(req)) => Uuid::parse_str(&req.job_id).unwrap(),
-            Some(Message::FitRequest(req)) => Uuid::parse_str(&req.job_id).unwrap(),
-            None => panic!("empty coordinator message"),
-        }
-    }
-
     #[tokio::test]
     async fn fit_no_workers_errors() {
         let state = State::new();
@@ -569,7 +570,8 @@ mod tests {
         let state = State::new();
         let (sender, mut receiver) = mpsc::channel(4);
         let addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
-        state.add_worker(addr, sender);
+        let worker_id = Uuid::new_v4();
+        state.add_worker(worker_id, addr, sender);
 
         let job = state.add_job(Uuid::new_v4());
         let job_id = job.id();
@@ -577,9 +579,9 @@ mod tests {
         let responder_state = state.clone();
         let responder = tokio::spawn(async move {
             let message = receiver.recv().await.expect("a WeightsRequest");
-            assert_eq!(job_id_of(&message), job_id);
+            assert_eq!(request_id(&message, worker_id).job_id, job_id);
             responder_state
-                .set_fit_result(job_id, addr, worker_update(1.0))
+                .set_fit_result(request_id(&message, worker_id), worker_update(1.0))
                 .unwrap();
         });
 
@@ -606,7 +608,8 @@ mod tests {
         let state = State::new();
         let (sender, mut receiver) = mpsc::channel(4);
         let addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
-        state.add_worker(addr, sender);
+        let worker_id = Uuid::new_v4();
+        state.add_worker(worker_id, addr, sender);
 
         let job = state.add_job(Uuid::new_v4());
         let job_id = job.id();
@@ -616,9 +619,12 @@ mod tests {
             // 1 WeightsRequest, whose metrics are ignored, + 2 FitRequests.
             for _ in 0..3 {
                 let message = receiver.recv().await.expect("a request");
-                assert_eq!(job_id_of(&message), job_id);
+                assert_eq!(request_id(&message, worker_id).job_id, job_id);
                 responder_state
-                    .set_fit_result(job_id, addr, worker_update_with_metrics(2.0, 0.5, 100))
+                    .set_fit_result(
+                        request_id(&message, worker_id),
+                        worker_update_with_metrics(2.0, 0.5, 100),
+                    )
                     .unwrap();
             }
         });
@@ -664,7 +670,8 @@ mod tests {
         let state = State::new();
         let (sender, mut receiver) = mpsc::channel(4);
         let addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
-        state.add_worker(addr, sender);
+        let worker_id = Uuid::new_v4();
+        state.add_worker(worker_id, addr, sender);
 
         let job = state.add_job(Uuid::new_v4());
         let job_id = job.id();
@@ -678,17 +685,17 @@ mod tests {
             // strategy sends round 1's update. If it didn't stop early, round
             // 2's FitRequest would go unanswered and the test would time out.
             let message = receiver.recv().await.expect("a WeightsRequest");
-            assert_eq!(job_id_of(&message), job_id);
+            assert_eq!(request_id(&message, worker_id).job_id, job_id);
             responder_state
-                .set_fit_result(job_id, addr, worker_update(1.0))
+                .set_fit_result(request_id(&message, worker_id), worker_update(1.0))
                 .unwrap();
 
             drop(updates_rx);
 
             let message = receiver.recv().await.expect("round 1's FitRequest");
-            assert_eq!(job_id_of(&message), job_id);
+            assert_eq!(request_id(&message, worker_id).job_id, job_id);
             responder_state
-                .set_fit_result(job_id, addr, worker_update(1.0))
+                .set_fit_result(request_id(&message, worker_id), worker_update(1.0))
                 .unwrap();
         });
 
@@ -707,26 +714,28 @@ mod tests {
         let state = State::new();
         let mut workers = Vec::new();
         for (port, update) in (1..).zip(updates) {
+            let id = Uuid::new_v4();
             let addr = SocketAddr::from(([127, 0, 0, 1], port));
             let (sender, receiver) = mpsc::channel(4);
-            state.add_worker(addr, sender);
-            workers.push((addr, receiver, update));
+            state.add_worker(id, addr, sender);
+            workers.push((id, receiver, update));
         }
         let job = state.add_job(Uuid::new_v4());
-        let job_id = job.id();
 
         let responder = tokio::spawn(async move {
-            let (addr, receiver, _) = &mut workers[0];
-            receiver.recv().await.expect("a WeightsRequest");
+            let (id, receiver, _) = &mut workers[0];
+            let message = receiver.recv().await.expect("a WeightsRequest");
             state
-                .set_fit_result(job_id, *addr, worker_update(1.0))
+                .set_fit_result(request_id(&message, *id), worker_update(1.0))
                 .unwrap();
 
             // Keep the receivers, so that no worker counts as disconnected.
             let mut receivers = Vec::new();
-            for (addr, mut receiver, update) in workers {
-                receiver.recv().await.expect("a FitRequest");
-                state.set_fit_result(job_id, addr, update).unwrap();
+            for (id, mut receiver, update) in workers {
+                let message = receiver.recv().await.expect("a FitRequest");
+                state
+                    .set_fit_result(request_id(&message, id), update)
+                    .unwrap();
                 receivers.push(receiver);
             }
             receivers

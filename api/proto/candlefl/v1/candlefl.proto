@@ -9,7 +9,7 @@ import "worker.proto";
 
 service Subscriber {
     // Subscribe to the coordinator for messages
-    rpc Subscribe(google.protobuf.Empty) returns (stream CoordinatorMessage) {}
+    rpc Subscribe(SubscribeRequest) returns (stream CoordinatorMessage) {}
 }
 
 service Publisher {
@@ -20,6 +20,12 @@ service Publisher {
 service Command {
     // Start federated learning with all connected workers
     rpc Train(TrainRequest) returns (stream TrainResponse) {}
+}
+
+message SubscribeRequest {
+    // A UUID identifying the worker. It stays the same when the worker
+    // reconnects, unlike its address.
+    string worker_id = 1;
 }
 
 message TrainRequest {
@@ -44,4 +50,5 @@ message WorkerMetrics {
     string address = 1;
     float loss = 2;
     uint64 num_examples = 3;
+    string worker_id = 4;
 }

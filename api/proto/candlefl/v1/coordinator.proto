@@ -11,9 +11,14 @@ message CoordinatorMessage {
 
 message WeightsRequest {
     string job_id = 1;
+    // A UUID identifying the round, echoed in the response.
+    string round_id = 2;
 }
 
 message FitRequest {
     string job_id = 1;
     bytes weights = 2;
+    // A UUID identifying the round, echoed in the response. Requests with the
+    // same ID are the same request, sent again.
+    string round_id = 3;
 }

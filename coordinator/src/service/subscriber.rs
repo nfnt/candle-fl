@@ -6,7 +6,8 @@ use tonic::{Request, Response, Status};
 use tracing::info;
 
 use crate::{
-    candlefl::{CoordinatorMessage, subscriber_server::Subscriber},
+    candlefl::{CoordinatorMessage, SubscribeRequest, subscriber_server::Subscriber},
+    service::parse_id,
     state::State,
 };
 
@@ -27,17 +28,19 @@ impl Subscriber for SubscriberService {
 
     async fn subscribe(
         &self,
-        request: Request<()>,
+        request: Request<SubscribeRequest>,
     ) -> Result<Response<Self::SubscribeStream>, Status> {
         let addr = request
             .remote_addr()
             .ok_or_else(|| Status::internal("missing remote address"))?;
 
-        info!(%addr, "worker subscribing");
+        let worker_id = parse_id("worker", &request.get_ref().worker_id)?;
+
+        info!(%worker_id, %addr, "worker subscribing");
 
         let (sender, receiver) = mpsc::channel(32);
 
-        self.state.add_worker(addr, sender);
+        self.state.add_worker(worker_id, addr, sender);
 
         Ok(Response::new(
             Box::pin(ReceiverStream::new(receiver).map(Ok)) as Self::SubscribeStream,
