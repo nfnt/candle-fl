@@ -15,7 +15,7 @@ use coordinator::{
     },
     service::{CommandService, PublisherService, SubscriberService},
     state::State,
-    strategy::FedAvg,
+    strategy::{FedAvg, Runner},
 };
 use tokio::{net::TcpListener, task::JoinHandle};
 use tokio_stream::wrappers::TcpListenerStream;
@@ -39,7 +39,7 @@ impl TestCoordinator {
         let incoming = TcpListenerStream::new(listener);
 
         let state = State::new();
-        let command_service = CommandService::new(FedAvg::new(), state.clone());
+        let command_service = CommandService::new(Runner::new(FedAvg::new(), state.clone()));
         let publisher_service = PublisherService::new(state.clone());
         let subscriber_service = SubscriberService::new(state);
 

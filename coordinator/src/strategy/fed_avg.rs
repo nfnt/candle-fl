@@ -1,13 +1,12 @@
 use std::collections::HashMap;
 
 use candle_core::Tensor;
-use tokio::sync::mpsc;
-use tracing::{info, warn};
+use tracing::warn;
 use uuid::Uuid;
 
 use crate::{
     state::{Job, WorkerFitResult},
-    strategy::{Error, RoundMetrics, RoundUpdate, Strategy, WorkerMetrics},
+    strategy::{Error, RoundMetrics, RoundResult, Strategy, WorkerMetrics},
 };
 
 /// [FederatedAveraging](https://arxiv.org/abs/1602.05629)
@@ -22,133 +21,22 @@ impl FedAvg {
 }
 
 impl Strategy for FedAvg {
-    /// Fit model weights using federated averaging by training on data
-    /// provided by connected workers, reporting each round's aggregate on
-    /// `updates` as it completes.
-    ///
-    /// # Examples
-    ///
-    /// `num_rounds = 0` skips straight to reporting the initial weights
-    /// fetched from the first connected worker -- useful here to show the
-    /// full flow without a fake worker also having to answer `FitRequest`s.
-    ///
-    /// ```
-    /// # #[tokio::main]
-    /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    /// use std::collections::HashMap;
-    ///
-    /// use candle_core::{Device, Tensor};
-    /// use coordinator::{
-    ///     candlefl::coordinator_message,
-    ///     state::{RequestId, State, WorkerUpdate},
-    ///     strategy::{FedAvg, Strategy},
-    /// };
-    /// use tokio::sync::mpsc;
-    /// use uuid::Uuid;
-    ///
-    /// let state = State::new();
-    ///
-    /// let (sender, mut receiver) = mpsc::channel(4);
-    /// let addr = "127.0.0.1:1".parse().unwrap();
-    /// let worker_id = Uuid::new_v4();
-    /// state.add_worker(worker_id, addr, sender);
-    ///
-    /// // In a real coordinator, 'Runner' creates and removes the job around
-    /// // a strategy's 'fit' call; here there's no 'Runner' involved, so the
-    /// // example does that itself.
-    /// let job = state.add_job(Uuid::new_v4());
-    ///
-    /// let responder = {
-    ///     let state = state.clone();
-    ///     let job_id = job.id();
-    ///     tokio::spawn(async move {
-    ///         let message = receiver.recv().await.expect("a WeightsRequest");
-    ///         let Some(coordinator_message::Message::WeightsRequest(request)) = message.message
-    ///         else {
-    ///             panic!("expected a WeightsRequest");
-    ///         };
-    ///         let request = RequestId {
-    ///             job_id,
-    ///             round_id: request.round_id.parse().unwrap(),
-    ///             worker_id,
-    ///         };
-    ///         let mut weights = HashMap::new();
-    ///         weights.insert("a".to_string(), Tensor::new(vec![1.0, 1.0], &Device::Cpu)?);
-    ///         let update = WorkerUpdate { weights, metrics: None };
-    ///         state.set_fit_result(request, update)
-    ///     })
-    /// };
-    ///
-    /// let strategy = FedAvg::new();
-    /// let (updates_tx, mut updates_rx) = mpsc::channel(4);
-    /// strategy.fit(&job, 0, updates_tx).await?;
-    /// responder.await??;
-    ///
-    /// let update = updates_rx.recv().await.expect("the round 0 update");
-    /// assert_eq!(update.round, 0);
-    /// assert_eq!(update.weights.get("a").unwrap().to_vec1::<f64>()?, vec![1.0, 1.0]);
-    ///
-    /// state.remove_job(job.id());
-    /// # Ok(())
-    /// # }
-    /// ```
-    async fn fit(
+    /// Train on all connected workers, each starting from `weights`, and
+    /// average the weights that they return.
+    async fn round(
         &self,
         job: &Job,
-        num_rounds: u64,
-        updates: mpsc::Sender<RoundUpdate>,
-    ) -> Result<(), Error> {
-        let mut weights = job.get_weights(Uuid::new_v4()).await?;
+        round_id: Uuid,
+        weights: &HashMap<String, Tensor>,
+    ) -> Result<RoundResult, Error> {
+        let mut results = job.fit_round(round_id, weights).await?;
+        skip_mismatched(job.id(), weights, &mut results);
 
-        if num_rounds == 0 {
-            send_update(&updates, job.id(), 0, weights, None).await;
-            return Ok(());
-        }
-
-        for round in 1..=num_rounds {
-            info!(job_id = %job.id(), "starting round {round}");
-            let mut results = job.fit_round(Uuid::new_v4(), &weights).await?;
-            skip_mismatched(job.id(), &weights, &mut results);
-
-            let metrics = round_metrics(&results);
-            weights = average_weights(job.id(), &results)?;
-
-            if !send_update(&updates, job.id(), round, weights.clone(), Some(metrics)).await {
-                break;
-            }
-        }
-
-        Ok(())
-    }
-}
-
-/// Send `weights` for `round` on `updates`, logging (rather than erroring)
-/// if the receiver has hung up -- the caller (e.g. a disconnected gRPC
-/// client) is simply no longer listening, which is not itself a failure of
-/// the training run. Returns whether the update was actually delivered, so
-/// callers can stop early once nobody is listening.
-async fn send_update(
-    updates: &mpsc::Sender<RoundUpdate>,
-    job_id: Uuid,
-    round: u64,
-    weights: HashMap<String, Tensor>,
-    metrics: Option<RoundMetrics>,
-) -> bool {
-    let delivered = updates
-        .send(RoundUpdate {
-            job_id,
-            round,
-            weights,
-            metrics,
+        Ok(RoundResult {
+            metrics: round_metrics(&results),
+            weights: average_weights(job.id(), &results)?,
         })
-        .await
-        .is_ok();
-
-    if !delivered {
-        info!(job_id = %job_id, round, "no one is listening for round updates anymore; stopping early");
     }
-
-    delivered
 }
 
 /// Drop the results that don't have the same parameters as `expected`, the
@@ -280,7 +168,7 @@ mod tests {
     use super::*;
     use crate::{
         state::{FitMetrics, State, WorkerFitResult, WorkerUpdate},
-        test_util::{request_id, tensor_map, worker_update},
+        test_util::{request_id, tensor_map},
     };
 
     fn worker_fit_result(addr: &str, value: f64, metrics: Option<FitMetrics>) -> WorkerFitResult {
@@ -551,13 +439,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fit_no_workers_errors() {
-        let state = State::new();
-        let job = state.add_job(Uuid::new_v4());
-        let strategy = FedAvg::new();
-        let (updates_tx, _updates_rx) = mpsc::channel(4);
+    async fn round_without_workers_errors() {
+        let job = State::new().add_job(Uuid::new_v4());
 
-        let err = strategy.fit(&job, 1, updates_tx).await.unwrap_err();
+        let err = FedAvg::new()
+            .round(&job, Uuid::new_v4(), &tensor_map(1.0))
+            .await
+            .unwrap_err();
 
         assert!(matches!(
             err,
@@ -565,170 +453,20 @@ mod tests {
         ));
     }
 
-    #[tokio::test]
-    async fn fit_zero_rounds_reports_initial_weights_unchanged() {
-        let state = State::new();
-        let (sender, mut receiver) = mpsc::channel(4);
-        let addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
-        let worker_id = Uuid::new_v4();
-        state.add_worker(worker_id, addr, sender);
-
-        let job = state.add_job(Uuid::new_v4());
-        let job_id = job.id();
-
-        let responder_state = state.clone();
-        let responder = tokio::spawn(async move {
-            let message = receiver.recv().await.expect("a WeightsRequest");
-            assert_eq!(request_id(&message, worker_id).job_id, job_id);
-            responder_state
-                .set_fit_result(request_id(&message, worker_id), worker_update(1.0))
-                .unwrap();
-        });
-
-        let strategy = FedAvg::new();
-        let (updates_tx, mut updates_rx) = mpsc::channel(4);
-        tokio::time::timeout(Duration::from_secs(5), strategy.fit(&job, 0, updates_tx))
-            .await
-            .expect("must not hang")
-            .unwrap();
-        responder.await.unwrap();
-
-        let update = updates_rx.recv().await.expect("a round 0 update");
-        assert_eq!(update.round, 0);
-        assert_eq!(
-            update.weights.get("a").unwrap().to_vec1::<f64>().unwrap(),
-            vec![1.0, 1.0]
-        );
-        assert!(update.metrics.is_none());
-        assert!(updates_rx.recv().await.is_none(), "only one update");
-    }
-
-    #[tokio::test]
-    async fn fit_two_rounds_averages_across_rounds() {
-        let state = State::new();
-        let (sender, mut receiver) = mpsc::channel(4);
-        let addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
-        let worker_id = Uuid::new_v4();
-        state.add_worker(worker_id, addr, sender);
-
-        let job = state.add_job(Uuid::new_v4());
-        let job_id = job.id();
-
-        let responder_state = state.clone();
-        let responder = tokio::spawn(async move {
-            // 1 WeightsRequest, whose metrics are ignored, + 2 FitRequests.
-            for _ in 0..3 {
-                let message = receiver.recv().await.expect("a request");
-                assert_eq!(request_id(&message, worker_id).job_id, job_id);
-                responder_state
-                    .set_fit_result(
-                        request_id(&message, worker_id),
-                        worker_update_with_metrics(2.0, 0.5, 100),
-                    )
-                    .unwrap();
-            }
-        });
-
-        let strategy = FedAvg::new();
-        let (updates_tx, mut updates_rx) = mpsc::channel(4);
-        tokio::time::timeout(Duration::from_secs(5), strategy.fit(&job, 2, updates_tx))
-            .await
-            .expect("must not hang")
-            .unwrap();
-        responder.await.unwrap();
-
-        // A single worker: averaging is the identity, each round, and the
-        // round's aggregate metrics are exactly that worker's own.
-        let first = updates_rx.recv().await.expect("round 1 update");
-        assert_eq!(first.round, 1);
-        assert_eq!(
-            first.weights.get("a").unwrap().to_vec1::<f64>().unwrap(),
-            vec![2.0, 2.0]
-        );
-        let first_metrics = first.metrics.as_ref().expect("round 1 has metrics");
-        assert_eq!(first_metrics.loss, 0.5);
-        assert_eq!(first_metrics.num_examples, 100);
-        assert_eq!(first_metrics.workers.len(), 1);
-        assert_eq!(first_metrics.workers[0].metrics.loss, 0.5);
-        assert_eq!(first_metrics.workers[0].metrics.num_examples, 100);
-        assert_eq!(first_metrics.workers[0].addr, addr);
-
-        let second = updates_rx.recv().await.expect("round 2 update");
-        assert_eq!(second.round, 2);
-        assert_eq!(second.job_id, first.job_id);
-        assert_eq!(
-            second.weights.get("a").unwrap().to_vec1::<f64>().unwrap(),
-            vec![2.0, 2.0]
-        );
-        assert_eq!(second.metrics.unwrap().workers[0].addr, addr);
-
-        assert!(updates_rx.recv().await.is_none(), "only two updates");
-    }
-
-    #[tokio::test]
-    async fn fit_stops_early_once_the_receiver_is_dropped() {
-        let state = State::new();
-        let (sender, mut receiver) = mpsc::channel(4);
-        let addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
-        let worker_id = Uuid::new_v4();
-        state.add_worker(worker_id, addr, sender);
-
-        let job = state.add_job(Uuid::new_v4());
-        let job_id = job.id();
-
-        let (updates_tx, updates_rx) = mpsc::channel(4);
-
-        let responder_state = state.clone();
-        let responder = tokio::spawn(async move {
-            // The updates receiver is dropped *before* answering round 1's
-            // FitRequest, so the channel is always closed by the time the
-            // strategy sends round 1's update. If it didn't stop early, round
-            // 2's FitRequest would go unanswered and the test would time out.
-            let message = receiver.recv().await.expect("a WeightsRequest");
-            assert_eq!(request_id(&message, worker_id).job_id, job_id);
-            responder_state
-                .set_fit_result(request_id(&message, worker_id), worker_update(1.0))
-                .unwrap();
-
-            drop(updates_rx);
-
-            let message = receiver.recv().await.expect("round 1's FitRequest");
-            assert_eq!(request_id(&message, worker_id).job_id, job_id);
-            responder_state
-                .set_fit_result(request_id(&message, worker_id), worker_update(1.0))
-                .unwrap();
-        });
-
-        let strategy = FedAvg::new();
-
-        tokio::time::timeout(Duration::from_secs(5), strategy.fit(&job, 5, updates_tx))
-            .await
-            .expect("must not hang")
-            .unwrap();
-        responder.await.unwrap();
-    }
-
-    /// Run one round with a worker for each of `updates`. The first one also
-    /// provides the initial weights, `tensor_map(1.0)`.
-    async fn fit_one_round(updates: Vec<WorkerUpdate>) -> Result<RoundUpdate, Error> {
+    /// Run one round, starting from `tensor_map(1.0)`, with a worker for each
+    /// of `updates`.
+    async fn round_with(updates: Vec<WorkerUpdate>) -> Result<RoundResult, Error> {
         let state = State::new();
         let mut workers = Vec::new();
-        for (port, update) in (1..).zip(updates) {
+        for update in updates {
             let id = Uuid::new_v4();
-            let addr = SocketAddr::from(([127, 0, 0, 1], port));
             let (sender, receiver) = mpsc::channel(4);
-            state.add_worker(id, addr, sender);
+            state.add_worker(id, "127.0.0.1:1".parse().unwrap(), sender);
             workers.push((id, receiver, update));
         }
         let job = state.add_job(Uuid::new_v4());
 
-        let responder = tokio::spawn(async move {
-            let (id, receiver, _) = &mut workers[0];
-            let message = receiver.recv().await.expect("a WeightsRequest");
-            state
-                .set_fit_result(request_id(&message, *id), worker_update(1.0))
-                .unwrap();
-
+        let responses = async {
             // Keep the receivers, so that no worker counts as disconnected.
             let mut receivers = Vec::new();
             for (id, mut receiver, update) in workers {
@@ -739,18 +477,15 @@ mod tests {
                 receivers.push(receiver);
             }
             receivers
-        });
+        };
 
-        let (updates_tx, mut updates_rx) = mpsc::channel(4);
-        let result = tokio::time::timeout(
-            Duration::from_secs(5),
-            FedAvg::new().fit(&job, 1, updates_tx),
-        )
+        let weights = tensor_map(1.0);
+        let (result, _) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(FedAvg.round(&job, Uuid::new_v4(), &weights), responses)
+        })
         .await
         .expect("must not hang");
-        responder.await.unwrap();
-
-        result.map(|()| updates_rx.try_recv().expect("a round 1 update"))
+        result
     }
 
     fn mismatched_update() -> WorkerUpdate {
@@ -761,28 +496,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fit_skips_a_mismatched_worker() {
-        let update = fit_one_round(vec![
+    async fn round_skips_a_mismatched_worker() {
+        let result = round_with(vec![
             mismatched_update(),
             worker_update_with_metrics(2.0, 0.5, 10),
         ])
         .await
         .unwrap();
 
-        assert_eq!(update.weights.len(), 1);
+        assert_eq!(result.weights.len(), 1);
         assert_eq!(
-            update.weights["a"].to_vec1::<f64>().unwrap(),
+            result.weights["a"].to_vec1::<f64>().unwrap(),
             vec![2.0, 2.0]
         );
         // The skipped worker doesn't count towards the metrics either.
-        let metrics = update.metrics.unwrap();
-        assert_eq!(metrics.num_examples, 10);
-        assert_eq!(metrics.workers.len(), 1);
+        assert_eq!(result.metrics.num_examples, 10);
+        assert_eq!(result.metrics.workers.len(), 1);
     }
 
     #[tokio::test]
-    async fn fit_errors_if_every_worker_is_mismatched() {
-        let err = fit_one_round(vec![mismatched_update()]).await.unwrap_err();
+    async fn round_errors_if_every_worker_is_mismatched() {
+        let err = round_with(vec![mismatched_update()]).await.unwrap_err();
 
         assert!(matches!(err, Error::NoResults));
     }

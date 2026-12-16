@@ -8,7 +8,7 @@ use coordinator::{
     },
     service::{CommandService, PublisherService, SubscriberService},
     state::State,
-    strategy::FedAvg,
+    strategy::{FedAvg, Runner},
 };
 use tonic::transport::Server;
 use tonic_health::server::health_reporter;
@@ -41,7 +41,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let state = State::with_deadline(deadline);
 
-    let command_service = CommandService::new(FedAvg::new(), state.clone());
+    let command_service = CommandService::new(Runner::new(FedAvg::new(), state.clone()));
     let publisher_service = PublisherService::new(state.clone());
     let subscriber_service = SubscriberService::new(state.clone());
 

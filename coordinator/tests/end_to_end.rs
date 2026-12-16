@@ -7,19 +7,38 @@
 use std::time::Duration;
 
 use candle_core::{Device, safetensors::load_buffer};
-use coordinator::candlefl::{TrainRequest, TrainResponse, command_client::CommandClient};
+use coordinator::candlefl::{
+    RoundUpdate, TrainRequest, TrainResponse, command_client::CommandClient, train_response::Update,
+};
 use tokio_stream::StreamExt;
-use tonic::transport::Channel;
+use tonic::{Streaming, transport::Channel};
 
 mod common;
 
 use common::{FakeWorker, TestCoordinator};
 
-/// Drive a full training run over gRPC, collecting every streamed round.
-async fn train(
-    addr: std::net::SocketAddr,
-    rounds: u64,
-) -> Result<Vec<TrainResponse>, tonic::Status> {
+/// Receive the job's ID, which is always sent first.
+async fn next_job_id(stream: &mut Streaming<TrainResponse>) -> String {
+    match stream.next().await.unwrap().unwrap().update {
+        Some(Update::JobId(job_id)) => job_id,
+        other => panic!("expected the job's ID, got {other:?}"),
+    }
+}
+
+/// Receive the next round, or `None` at the end of the job.
+async fn next_round(
+    stream: &mut Streaming<TrainResponse>,
+) -> Result<Option<RoundUpdate>, tonic::Status> {
+    match stream.message().await?.map(|response| response.update) {
+        Some(Some(Update::Round(round))) => Ok(Some(round)),
+        None => Ok(None),
+        other => panic!("expected a round, got {other:?}"),
+    }
+}
+
+/// Drive a full training run over gRPC, collecting every streamed round after
+/// the initial weights.
+async fn train(addr: std::net::SocketAddr, rounds: u64) -> Result<Vec<RoundUpdate>, tonic::Status> {
     let channel = Channel::builder(format!("http://{addr}").parse().unwrap())
         .connect()
         .await
@@ -30,10 +49,15 @@ async fn train(
         .await?
         .into_inner();
 
+    let job_id = next_job_id(&mut stream).await;
     let mut responses = Vec::new();
-    while let Some(response) = stream.next().await {
-        responses.push(response?);
+    while let Some(round) = next_round(&mut stream).await? {
+        assert_eq!(round.job_id, job_id);
+        responses.push(round);
     }
+    let initial = responses.remove(0);
+    assert_eq!(initial.round, 0);
+    assert!(initial.metrics.is_none());
     Ok(responses)
 }
 

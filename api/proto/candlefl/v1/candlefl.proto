@@ -20,6 +20,10 @@ service Publisher {
 service Command {
     // Start federated learning with all connected workers
     rpc Train(TrainRequest) returns (stream TrainResponse) {}
+    // Follow a job, beginning with its latest completed round
+    rpc Attach(AttachRequest) returns (stream TrainResponse) {}
+    // Stop a running job, and wait until it has ended
+    rpc Cancel(CancelRequest) returns (CancelResponse) {}
 }
 
 message SubscribeRequest {
@@ -32,11 +36,36 @@ message TrainRequest {
     uint64 rounds = 1;
 }
 
+message AttachRequest {
+    // The running job, if absent.
+    optional string job_id = 1;
+}
+
+message CancelRequest {
+    // The running job, if absent.
+    optional string job_id = 1;
+}
+
+message CancelResponse {
+    string job_id = 1;
+}
+
 message TrainResponse {
+    oneof update {
+        // The job's ID. Always sent first and immediately, even if the job
+        // doesn't have its initial weights yet.
+        string job_id = 1;
+        RoundUpdate round = 2;
+    }
+}
+
+// Sent once for the initial weights, as round 0, and for each completed round.
+// Rounds may be skipped for a client that doesn't keep up.
+message RoundUpdate {
     string job_id = 1;
     uint64 round = 2;
     bytes weights = 3;
-    // Absent for the round-0 update, which carries initial weights only.
+    // Absent for round 0.
     RoundMetrics metrics = 4;
 }
 

@@ -2,13 +2,15 @@ use std::{collections::HashMap, future::Future, net::SocketAddr};
 
 use candle_core::Tensor;
 use thiserror::Error as ThisError;
-use tokio::sync::mpsc;
 use uuid::Uuid;
 
 pub use fed_avg::FedAvg;
-pub use runner::{RunStream, Runner};
+pub use runner::{Failure, RunStream, Runner};
 
-use crate::state::{FitMetrics, Job};
+use crate::{
+    candlefl,
+    state::{FitMetrics, Job},
+};
 
 mod fed_avg;
 mod runner;
@@ -19,10 +21,18 @@ pub enum Error {
     State(#[from] crate::state::Error),
     #[error("a training run is already in progress (job {0})")]
     AlreadyRunning(Uuid),
+    #[error("unknown job \"{0}\"")]
+    UnknownJob(Uuid),
+    #[error("no job is running")]
+    NotRunning,
+    #[error("stopped because no client was following the job")]
+    NotFollowed,
     #[error("no worker returned usable weights")]
     NoResults,
     #[error("tensor operation failed: {0}")]
     Candle(#[from] candle_core::Error),
+    #[error("failed to serialize weights: {0}")]
+    SafeTensor(#[from] safetensors::SafeTensorError),
 }
 
 /// One worker's contribution to a round's aggregate metrics.
@@ -42,35 +52,47 @@ pub struct RoundMetrics {
     pub workers: Vec<WorkerMetrics>,
 }
 
-/// One completed round's aggregate, reported while `fit` is still running.
-#[derive(Debug)]
-pub struct RoundUpdate {
-    pub job_id: Uuid,
-    pub round: u64,
-    pub weights: HashMap<String, Tensor>,
-    /// `None` for the round-0 update, which carries initial weights only --
-    /// no training happened for it.
-    pub metrics: Option<RoundMetrics>,
+impl From<RoundMetrics> for candlefl::RoundMetrics {
+    fn from(metrics: RoundMetrics) -> Self {
+        Self {
+            loss: metrics.loss,
+            num_examples: metrics.num_examples,
+            workers: metrics
+                .workers
+                .into_iter()
+                .map(|worker| candlefl::WorkerMetrics {
+                    worker_id: worker.worker_id.to_string(),
+                    address: worker.addr.to_string(),
+                    loss: worker.metrics.loss,
+                    num_examples: worker.metrics.num_examples,
+                })
+                .collect(),
+        }
+    }
 }
 
-/// A federated learning strategy: how model weights are fit across
-/// connected workers over a number of rounds.
+/// The outcome of one round of training.
+#[derive(Debug)]
+pub struct RoundResult {
+    pub weights: HashMap<String, Tensor>,
+    pub metrics: RoundMetrics,
+}
+
+/// A federated learning strategy: how the connected workers are used to
+/// improve a model's weights in a round of training.
+///
+/// The `Runner` calls it for each round of a job. A strategy must not keep
+/// state between rounds, as that would be lost when a job is resumed after a
+/// restart of the coordinator.
 pub trait Strategy: Send + Sync + 'static {
-    /// Fit model weights over `num_rounds` rounds of training against
-    /// `job`, reporting each round's aggregate on `updates` as soon as it
-    /// completes.
+    /// Perform one round of training, starting from `weights`.
     ///
-    /// Rounds are numbered `1..=num_rounds`. `num_rounds == 0` still sends
-    /// a single `round: 0` update carrying the initial weights, so `updates`
-    /// always receives at least one item.
-    ///
-    /// A closed `updates` receiver (the caller is no longer listening, e.g.
-    /// a disconnected gRPC client) ends the run early and is *not* itself an
-    /// error -- there is nobody left to report a failure to.
-    fn fit(
+    /// `round_id` identifies the round in requests to workers, see
+    /// `Job::fit_round`.
+    fn round(
         &self,
         job: &Job,
-        num_rounds: u64,
-        updates: mpsc::Sender<RoundUpdate>,
-    ) -> impl Future<Output = Result<(), Error>> + Send;
+        round_id: Uuid,
+        weights: &HashMap<String, Tensor>,
+    ) -> impl Future<Output = Result<RoundResult, Error>> + Send;
 }

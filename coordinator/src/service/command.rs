@@ -1,12 +1,16 @@
-use std::pin::Pin;
+use std::{pin::Pin, sync::Arc};
 
-use tokio_stream::{Stream, StreamExt};
+use tokio_stream::{self as stream, Stream, StreamExt};
 use tonic::{Request, Response, Status};
+use uuid::Uuid;
 
 use crate::{
-    candlefl::{self, TrainRequest, TrainResponse, command_server::Command},
-    state::State,
-    strategy::{RoundMetrics, RoundUpdate, Runner, Strategy},
+    candlefl::{
+        AttachRequest, CancelRequest, CancelResponse, TrainRequest, TrainResponse,
+        command_server::Command, train_response::Update,
+    },
+    service::parse_id,
+    strategy::{Error, Failure, RunStream, Runner, Strategy},
 };
 
 pub struct CommandService<S> {
@@ -14,10 +18,8 @@ pub struct CommandService<S> {
 }
 
 impl<S: Strategy> CommandService<S> {
-    pub fn new(strategy: S, state: State) -> Self {
-        Self {
-            runner: Runner::new(strategy, state),
-        }
+    pub const fn new(runner: Runner<S>) -> Self {
+        Self { runner }
     }
 }
 
@@ -26,301 +28,170 @@ type TrainResponseStream = Pin<Box<dyn Stream<Item = Result<TrainResponse, Statu
 #[tonic::async_trait]
 impl<S: Strategy> Command for CommandService<S> {
     type TrainStream = TrainResponseStream;
+    type AttachStream = TrainResponseStream;
 
     async fn train(
         &self,
         request: Request<TrainRequest>,
     ) -> Result<Response<TrainResponseStream>, Status> {
-        let rounds = request.into_inner().rounds;
-
         let updates = self
             .runner
-            .start(rounds)
-            .map_err(|e| Status::failed_precondition(e.to_string()))?;
+            .start(request.into_inner().rounds)
+            .map_err(to_status)?;
+        Ok(Response::new(to_responses(updates)))
+    }
 
-        let responses = updates.map(|item| match item {
-            Ok(update) => to_response(update),
-            Err(e) => Err(Status::internal(format!("failed to train model: {e}"))),
-        });
+    async fn attach(
+        &self,
+        request: Request<AttachRequest>,
+    ) -> Result<Response<TrainResponseStream>, Status> {
+        let job_id = parse_job_id(request.get_ref().job_id.as_deref())?;
+        let updates = self.runner.attach(job_id).map_err(to_status)?;
+        Ok(Response::new(to_responses(updates)))
+    }
 
-        Ok(Response::new(Box::pin(responses) as TrainResponseStream))
+    async fn cancel(
+        &self,
+        request: Request<CancelRequest>,
+    ) -> Result<Response<CancelResponse>, Status> {
+        let job_id = parse_job_id(request.get_ref().job_id.as_deref())?;
+        let job_id = self.runner.cancel(job_id).await.map_err(to_status)?;
+        Ok(Response::new(CancelResponse {
+            job_id: job_id.to_string(),
+        }))
     }
 }
 
-/// Serialize one round's aggregate into a `TrainResponse`.
-///
-/// A serialization failure here ends the client's stream with this error;
-/// the strategy task driving `fit` only notices once its next `send` hits
-/// the now-closed channel, at which point it stops the same as it would for
-/// any other disconnected client.
-fn to_response(update: RoundUpdate) -> Result<TrainResponse, Status> {
-    let weights = safetensors::serialize(update.weights, None)
-        .map_err(|e| Status::internal(format!("invalid weights: {e}")))?;
-
-    Ok(TrainResponse {
-        job_id: update.job_id.to_string(),
-        round: update.round,
-        weights,
-        metrics: update.metrics.map(to_metrics),
-    })
+#[allow(clippy::result_large_err)]
+fn parse_job_id(id: Option<&str>) -> Result<Option<Uuid>, Status> {
+    id.map(|id| parse_id("job", id)).transpose()
 }
 
-fn to_metrics(metrics: RoundMetrics) -> candlefl::RoundMetrics {
-    candlefl::RoundMetrics {
-        loss: metrics.loss,
-        num_examples: metrics.num_examples,
-        workers: metrics
-            .workers
-            .into_iter()
-            .map(|worker| candlefl::WorkerMetrics {
-                worker_id: worker.worker_id.to_string(),
-                address: worker.addr.to_string(),
-                loss: worker.metrics.loss,
-                num_examples: worker.metrics.num_examples,
-            })
-            .collect(),
+fn to_responses(updates: RunStream) -> TrainResponseStream {
+    let job_id = Update::JobId(updates.job_id.to_string());
+    let rounds = updates.map(|update| match update {
+        Ok(update) => Ok(Update::Round(Arc::unwrap_or_clone(update))),
+        Err(failure @ Failure::Failed(_)) => Err(Status::internal(failure.to_string())),
+        Err(failure @ Failure::Cancelled) => Err(Status::cancelled(failure.to_string())),
+    });
+    let responses = stream::once(Ok(job_id)).chain(rounds).map(|update| {
+        update.map(|update| TrainResponse {
+            update: Some(update),
+        })
+    });
+    Box::pin(responses)
+}
+
+// Used with 'map_err', which passes the error by value.
+#[allow(clippy::needless_pass_by_value)]
+fn to_status(error: Error) -> Status {
+    let message = error.to_string();
+    match error {
+        Error::AlreadyRunning(_) => Status::failed_precondition(message),
+        Error::UnknownJob(_) | Error::NotRunning => Status::not_found(message),
+        _ => Status::internal(message),
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::HashMap, sync::Arc};
-
-    use candle_core::Device;
-    use tokio::sync::{Notify, mpsc};
-
     use super::*;
     use crate::{
-        state::{FitMetrics, Job},
-        strategy::{Error, WorkerMetrics},
-        test_util::tensor_map,
+        state::State,
+        test_util::{ScriptedStrategy, Step, spawn_worker, value_of},
     };
 
-    /// A test double that emits `rounds` successful updates, sharing `job`'s
-    /// id, and then either succeeds or fails depending on `fails`.
-    #[derive(Clone, Copy)]
-    struct ScriptedStrategy {
-        rounds: u64,
-        fails: bool,
+    fn service() -> (CommandService<ScriptedStrategy>, ScriptedStrategy) {
+        let state = State::new();
+        spawn_worker(&state, 0.0);
+        let strategy = ScriptedStrategy::default();
+        let service = CommandService::new(Runner::new(strategy.clone(), state));
+        (service, strategy)
     }
 
-    impl Strategy for ScriptedStrategy {
-        async fn fit(
-            &self,
-            job: &Job,
-            _num_rounds: u64,
-            updates: mpsc::Sender<RoundUpdate>,
-        ) -> Result<(), Error> {
-            for round in 1..=self.rounds {
-                #[allow(clippy::cast_precision_loss)]
-                let value = round as f64;
-
-                // Keyed off 'round', so a test can assert that the metrics
-                // survive 'to_response' unchanged.
-                #[allow(clippy::cast_precision_loss)]
-                let loss = round as f32;
-                let metrics = RoundMetrics {
-                    loss,
-                    num_examples: round * 10,
-                    workers: vec![WorkerMetrics {
-                        worker_id: uuid::Uuid::nil(),
-                        addr: "127.0.0.1:1".parse().unwrap(),
-                        metrics: FitMetrics {
-                            loss,
-                            num_examples: round * 10,
-                        },
-                    }],
-                };
-
-                if updates
-                    .send(RoundUpdate {
-                        job_id: job.id(),
-                        round,
-                        weights: tensor_map(value),
-                        metrics: Some(metrics),
-                    })
-                    .await
-                    .is_err()
-                {
-                    return Ok(());
-                }
-            }
-
-            if self.fails {
-                Err(Error::NoResults)
-            } else {
-                Ok(())
-            }
-        }
-    }
-
-    async fn collect(stream: TrainResponseStream) -> Vec<Result<TrainResponse, Status>> {
-        stream.collect().await
-    }
-
-    #[tokio::test]
-    async fn train_streams_each_round_in_order() {
-        let service = CommandService::new(
-            ScriptedStrategy {
-                rounds: 3,
-                fails: false,
-            },
-            State::new(),
-        );
-
-        let response = service
-            .train(Request::new(TrainRequest { rounds: 3 }))
+    async fn train(service: &CommandService<ScriptedStrategy>, rounds: u64) -> TrainResponseStream {
+        service
+            .train(Request::new(TrainRequest { rounds }))
             .await
-            .unwrap();
+            .unwrap()
+            .into_inner()
+    }
 
-        let responses = collect(response.into_inner()).await;
-
-        assert_eq!(responses.len(), 3);
-
-        let job_id = responses[0].as_ref().unwrap().job_id.clone();
-        for (i, response) in responses.iter().enumerate() {
-            let response = response.as_ref().unwrap();
-            assert_eq!(response.job_id, job_id);
-            assert_eq!(response.round, u64::try_from(i + 1).unwrap());
-
-            let weights =
-                candle_core::safetensors::load_buffer(&response.weights, &Device::Cpu).unwrap();
-            let expected = u64::try_from(i + 1).unwrap();
-            #[allow(clippy::cast_precision_loss)]
-            let expected_f64 = expected as f64;
-            assert_eq!(
-                weights.get("a").unwrap().to_vec1::<f64>().unwrap(),
-                vec![expected_f64, expected_f64]
-            );
-
-            let metrics = response.metrics.as_ref().expect("every round has metrics");
-            #[allow(clippy::cast_precision_loss)]
-            let expected_loss = expected as f32;
-            assert_eq!(metrics.loss, expected_loss);
-            assert_eq!(metrics.num_examples, expected * 10);
-            assert_eq!(metrics.workers.len(), 1);
-            assert_eq!(metrics.workers[0].loss, expected_loss);
-            assert_eq!(metrics.workers[0].num_examples, expected * 10);
-            assert_eq!(metrics.workers[0].address, "127.0.0.1:1");
+    async fn next_job_id(responses: &mut TrainResponseStream) -> String {
+        match responses.next().await.unwrap().unwrap().update {
+            Some(Update::JobId(job_id)) => job_id,
+            other => panic!("expected the job's ID, got {other:?}"),
         }
-    }
-
-    #[test]
-    fn to_response_omits_metrics_for_the_round_0_update() {
-        let response = to_response(RoundUpdate {
-            job_id: uuid::Uuid::new_v4(),
-            round: 0,
-            weights: HashMap::new(),
-            metrics: None,
-        })
-        .unwrap();
-
-        assert_eq!(response.round, 0);
-        assert!(response.metrics.is_none());
-    }
-
-    #[tokio::test]
-    async fn train_maps_a_strategy_error_to_an_internal_status() {
-        let service = CommandService::new(
-            ScriptedStrategy {
-                rounds: 0,
-                fails: true,
-            },
-            State::new(),
-        );
-
-        let response = service
-            .train(Request::new(TrainRequest { rounds: 1 }))
-            .await
-            .unwrap();
-
-        let responses = collect(response.into_inner()).await;
-
-        assert_eq!(responses.len(), 1);
-        assert_eq!(
-            responses[0].as_ref().unwrap_err().code(),
-            tonic::Code::Internal
-        );
     }
 
     #[tokio::test]
     async fn train_streams_rounds_before_reporting_a_failure() {
-        let service = CommandService::new(
-            ScriptedStrategy {
-                rounds: 2,
-                fails: true,
-            },
-            State::new(),
-        );
+        let (service, strategy) = service();
+        strategy.then([Step::Return(1.0), Step::Fail]);
 
-        let response = service
-            .train(Request::new(TrainRequest { rounds: 2 }))
-            .await
-            .unwrap();
+        let mut responses = train(&service, 2).await;
 
-        let responses = collect(response.into_inner()).await;
-
+        let job_id = next_job_id(&mut responses).await;
+        let responses: Vec<_> = responses.collect().await;
         assert_eq!(responses.len(), 3);
-        assert!(responses[0].is_ok());
-        assert!(responses[1].is_ok());
+        let rounds: Vec<_> = responses[..2]
+            .iter()
+            .map(|response| match &response.as_ref().unwrap().update {
+                Some(Update::Round(round)) => round,
+                other => panic!("expected a round, got {other:?}"),
+            })
+            .collect();
+        for (update, round) in rounds.iter().zip([0u32, 1]) {
+            assert_eq!(update.job_id, job_id);
+            assert_eq!(update.round, u64::from(round));
+            assert_eq!(value_of(&update.weights), f64::from(round));
+        }
+        assert_eq!(
+            rounds[1].metrics,
+            Some(ScriptedStrategy::metrics(1.0).into())
+        );
         assert_eq!(
             responses[2].as_ref().unwrap_err().code(),
             tonic::Code::Internal
         );
     }
 
-    /// A test double that parks until `release` fires before completing,
-    /// so a test can hold a run open for as long as it needs to.
-    struct BlockingStrategy {
-        release: Arc<Notify>,
-    }
-
-    impl Strategy for BlockingStrategy {
-        async fn fit(
-            &self,
-            _job: &Job,
-            _num_rounds: u64,
-            _updates: mpsc::Sender<RoundUpdate>,
-        ) -> Result<(), Error> {
-            self.release.notified().await;
-            Ok(())
-        }
-    }
-
     #[tokio::test]
-    async fn train_rejects_a_second_call_while_a_run_is_in_progress() {
-        let release = Arc::new(Notify::new());
-        let service = CommandService::new(
-            BlockingStrategy {
-                release: Arc::clone(&release),
-            },
-            State::new(),
-        );
-
-        let first = service
-            .train(Request::new(TrainRequest { rounds: 1 }))
-            .await
-            .unwrap();
-
-        // Give the spawned fit task a chance to start (and park on
-        // 'release') before checking that a second call is rejected.
-        tokio::task::yield_now().await;
+    async fn errors_map_to_their_status_codes() {
+        let (service, _strategy) = service();
+        let mut first = train(&service, 1).await;
+        let job_id = next_job_id(&mut first).await;
 
         let second = service
             .train(Request::new(TrainRequest { rounds: 1 }))
             .await;
-        let status = second.err().unwrap();
-        assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+        assert_eq!(
+            second.err().unwrap().code(),
+            tonic::Code::FailedPrecondition
+        );
 
-        release.notify_one();
-        let responses = collect(first.into_inner()).await;
-        assert!(responses.is_empty());
+        let attach = async |job_id: &str| {
+            let job_id = Some(job_id.to_string());
+            let response = service.attach(Request::new(AttachRequest { job_id })).await;
+            response.err().map(|status| status.code())
+        };
+        assert_eq!(attach(&job_id).await, None);
+        assert_eq!(
+            attach("not-a-uuid").await,
+            Some(tonic::Code::InvalidArgument)
+        );
+        assert_eq!(
+            attach(&Uuid::new_v4().to_string()).await,
+            Some(tonic::Code::NotFound)
+        );
 
-        // The slot is released once the run ends, so a further call
-        // succeeds.
-        let third = service
-            .train(Request::new(TrainRequest { rounds: 1 }))
-            .await;
-        assert!(third.is_ok());
+        let cancel = async || {
+            let response = service.cancel(Request::new(CancelRequest { job_id: None }));
+            response.await.map(|response| response.into_inner().job_id)
+        };
+        assert_eq!(cancel().await.unwrap(), job_id);
+        let end = first.filter_map(Result::err).next().await.unwrap();
+        assert_eq!(end.code(), tonic::Code::Cancelled);
+        assert_eq!(cancel().await.unwrap_err().code(), tonic::Code::NotFound);
     }
 }
