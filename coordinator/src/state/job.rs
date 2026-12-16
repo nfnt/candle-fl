@@ -33,7 +33,6 @@
 
 use std::{
     collections::HashMap,
-    future::Future,
     net::SocketAddr,
     sync::{Arc, Mutex},
     time::Duration,
@@ -52,9 +51,12 @@ use crate::{
 type TaskMap = Arc<Mutex<HashMap<SocketAddr, oneshot::Sender<WorkerUpdate>>>>;
 type FitOutcome = (SocketAddr, Result<WorkerUpdate, Error>);
 
+/// One training run's view of the workers taking part in it.
 pub struct Job {
     id: Uuid,
     workers: Vec<Worker>,
+    // Maximum time to wait for a single worker request, if any.
+    deadline: Option<Duration>,
     // Each in-flight request registers a oneshot sender here, keyed by the
     // worker's address. It is removed either by 'set_result', once a
     // response arrives, or by the request's own task, if it gives up on the
@@ -66,14 +68,16 @@ pub struct Job {
 }
 
 impl Job {
-    pub fn new(id: Uuid, workers: Vec<Worker>) -> Self {
+    pub(super) fn new(id: Uuid, workers: Vec<Worker>, deadline: Option<Duration>) -> Self {
         Self {
             id,
             workers,
+            deadline,
             tasks: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
+    #[must_use]
     pub const fn id(&self) -> Uuid {
         self.id
     }
@@ -83,15 +87,11 @@ impl Job {
     /// The initial weights can be used to ensure that each worker starts
     /// training with the same weights.
     ///
-    /// Returns a future that resolves once the worker responds,
-    /// disconnects, or (if `timeout` is set) the deadline elapses. Fails
-    /// immediately, without awaiting anything, if the job has no connected
-    /// workers.
-    pub fn start_get_weights(
-        &self,
-        timeout: Option<Duration>,
-    ) -> Result<impl Future<Output = Result<HashMap<String, Tensor>, Error>> + Send + 'static, Error>
-    {
+    /// # Errors
+    ///
+    /// Returns an error if the job has no connected workers, or the worker
+    /// disconnects or times out before responding.
+    pub async fn get_weights(&self) -> Result<HashMap<String, Tensor>, Error> {
         let job_id = self.id;
 
         let Some(worker) = self.workers.first().cloned() else {
@@ -108,37 +108,38 @@ impl Job {
 
         let receiver = self.register(worker.addr());
 
-        let future = send_and_await(
+        let update = send_and_await(
             worker,
             message,
             receiver,
-            timeout,
+            self.deadline,
             Arc::clone(&self.tasks),
             job_id,
-        );
+        )
+        .await?;
 
         // A 'WeightsRequest' involves no training, so only the weights
         // themselves are of interest here -- any metrics on the update are
         // meaningless for it and never populated by the caller anyway.
-        Ok(async move { future.await.map(|update| update.weights) })
+        Ok(update.weights)
     }
 
     /// Perform a single round of training on all workers associated with
     /// this job.
     ///
     /// Each worker uses the provided weights to train a model and returns
-    /// the updated weights. Returns a future that resolves once every
-    /// worker has responded, disconnected, or (if `timeout` is set) had its
-    /// deadline elapse. The round succeeds as long as at least one worker
-    /// returns updated weights; workers that fail or drop out are logged
-    /// and skipped. Fails immediately, without awaiting anything, if the
-    /// job has no connected workers.
-    pub fn start_fit_round(
+    /// the updated weights. The round succeeds as long as at least one
+    /// worker returns updated weights; workers that fail or drop out are
+    /// logged and skipped.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the job has no connected workers, or every worker
+    /// disconnects, errors, or times out during the round.
+    pub async fn fit_round(
         &self,
         weights: &HashMap<String, Tensor>,
-        timeout: Option<Duration>,
-    ) -> Result<impl Future<Output = Result<Vec<WorkerFitResult>, Error>> + Send + 'static, Error>
-    {
+    ) -> Result<Vec<WorkerFitResult>, Error> {
         let job_id = self.id;
 
         if self.workers.is_empty() {
@@ -161,15 +162,16 @@ impl Job {
 
             let receiver = self.register(addr);
             let tasks = Arc::clone(&self.tasks);
+            let deadline = self.deadline;
 
             join_set.spawn(async move {
                 let result =
-                    send_and_await(worker, message, receiver, timeout, tasks, job_id).await;
+                    send_and_await(worker, message, receiver, deadline, tasks, job_id).await;
                 (addr, result)
             });
         }
 
-        Ok(collect_fit_results(job_id, join_set))
+        collect_fit_results(job_id, join_set).await
     }
 
     /// Complete the pending request for `addr` with a worker's response.
@@ -187,7 +189,7 @@ impl Job {
     /// worker nobody is currently waiting on (the common case, since giving
     /// up always removes the pending entry) is rejected rather than
     /// silently accepted.
-    pub fn set_result(&self, addr: SocketAddr, update: WorkerUpdate) -> Result<(), Error> {
+    pub(super) fn set_result(&self, addr: SocketAddr, update: WorkerUpdate) -> Result<(), Error> {
         let sender = self.tasks.lock().expect("tasks lock").remove(&addr);
         sender.map_or_else(
             || Err(Error::UnknownCompleter(addr)),
@@ -327,6 +329,8 @@ mod tests {
 
     use super::*;
 
+    const SHORT_DEADLINE: Option<Duration> = Some(Duration::from_millis(20));
+
     fn tensor_map(value: f64) -> HashMap<String, Tensor> {
         let mut map = HashMap::new();
         map.insert(
@@ -360,21 +364,23 @@ mod tests {
 
     #[tokio::test]
     async fn get_weights_no_workers_errors_immediately() {
-        let job = Job::new(Uuid::new_v4(), vec![]);
+        let job = Job::new(Uuid::new_v4(), vec![], None);
         let job_id = job.id();
 
-        let Err(err) = job.start_get_weights(None) else {
-            panic!("expected an error");
-        };
+        let err = job.get_weights().await.unwrap_err();
 
         assert!(matches!(err, Error::NoWorkers(id) if id == job_id));
     }
 
     #[tokio::test]
     async fn get_weights_disconnected_worker_errors_instead_of_hanging() {
-        let job = Job::new(Uuid::new_v4(), vec![disconnected_worker("127.0.0.1:1")]);
+        let job = Job::new(
+            Uuid::new_v4(),
+            vec![disconnected_worker("127.0.0.1:1")],
+            None,
+        );
 
-        let future = job.start_get_weights(None).unwrap();
+        let future = job.get_weights();
         let result = tokio::time::timeout(Duration::from_secs(5), future)
             .await
             .expect("must not hang");
@@ -386,9 +392,9 @@ mod tests {
     async fn get_weights_disconnect_after_send_errors_instead_of_hanging() {
         let (worker, mut receiver) = connected_worker("127.0.0.1:1");
         let addr = worker.addr();
-        let job = Job::new(Uuid::new_v4(), vec![worker]);
+        let job = Job::new(Uuid::new_v4(), vec![worker], None);
 
-        let future = job.start_get_weights(None).unwrap();
+        let future = job.get_weights();
 
         // Receive the request, confirming the send succeeded, then drop the
         // receiving half to simulate the worker disconnecting before it
@@ -412,14 +418,14 @@ mod tests {
     async fn get_weights_success() {
         let (worker, mut receiver) = connected_worker("127.0.0.1:1");
         let addr = worker.addr();
-        let job = Job::new(Uuid::new_v4(), vec![worker]);
+        let job = Arc::new(Job::new(Uuid::new_v4(), vec![worker], None));
 
-        let future = job.start_get_weights(None).unwrap();
+        let future = job.get_weights();
 
+        let responder_job = Arc::clone(&job);
         let responder = task::spawn(async move {
             receiver.recv().await.expect("a request");
-            job.set_result(addr, worker_update(1.0)).unwrap();
-            job
+            responder_job.set_result(addr, worker_update(1.0)).unwrap();
         });
 
         let result = tokio::time::timeout(Duration::from_secs(5), future)
@@ -439,11 +445,9 @@ mod tests {
         let (worker, _receiver) = connected_worker("127.0.0.1:1");
         // Keep the receiver alive (so the failure is a deadline, not a
         // disconnect) but never reply.
-        let job = Job::new(Uuid::new_v4(), vec![worker]);
+        let job = Job::new(Uuid::new_v4(), vec![worker], SHORT_DEADLINE);
 
-        let future = job
-            .start_get_weights(Some(Duration::from_millis(20)))
-            .unwrap();
+        let future = job.get_weights();
         let result = tokio::time::timeout(Duration::from_secs(5), future)
             .await
             .expect("must not hang");
@@ -453,12 +457,10 @@ mod tests {
 
     #[tokio::test]
     async fn fit_round_no_workers_errors_immediately() {
-        let job = Job::new(Uuid::new_v4(), vec![]);
+        let job = Job::new(Uuid::new_v4(), vec![], None);
         let job_id = job.id();
 
-        let Err(err) = job.start_fit_round(&tensor_map(1.0), None) else {
-            panic!("expected an error");
-        };
+        let err = job.fit_round(&tensor_map(1.0)).await.unwrap_err();
 
         assert!(matches!(err, Error::NoWorkers(id) if id == job_id));
     }
@@ -471,9 +473,11 @@ mod tests {
                 disconnected_worker("127.0.0.1:1"),
                 disconnected_worker("127.0.0.1:2"),
             ],
+            None,
         );
 
-        let future = job.start_fit_round(&tensor_map(1.0), None).unwrap();
+        let weights = tensor_map(1.0);
+        let future = job.fit_round(&weights);
         let result = tokio::time::timeout(Duration::from_secs(5), future)
             .await
             .expect("must not hang");
@@ -487,14 +491,17 @@ mod tests {
         let bad = disconnected_worker("127.0.0.1:2");
         let good_addr = good.addr();
 
-        let job = Job::new(Uuid::new_v4(), vec![good, bad]);
+        let job = Arc::new(Job::new(Uuid::new_v4(), vec![good, bad], None));
 
-        let future = job.start_fit_round(&tensor_map(1.0), None).unwrap();
+        let weights = tensor_map(1.0);
+        let future = job.fit_round(&weights);
 
+        let responder_job = Arc::clone(&job);
         let responder = task::spawn(async move {
             good_rx.recv().await.expect("a request");
-            job.set_result(good_addr, worker_update(2.0)).unwrap();
-            job
+            responder_job
+                .set_result(good_addr, worker_update(2.0))
+                .unwrap();
         });
 
         let result = tokio::time::timeout(Duration::from_secs(5), future)
@@ -565,11 +572,9 @@ mod tests {
         // not something fixed here.
         let (worker, _receiver) = connected_worker("127.0.0.1:1");
         let addr = worker.addr();
-        let job = Job::new(Uuid::new_v4(), vec![worker]);
+        let job = Job::new(Uuid::new_v4(), vec![worker], SHORT_DEADLINE);
 
-        let future = job
-            .start_get_weights(Some(Duration::from_millis(20)))
-            .unwrap();
+        let future = job.get_weights();
         let result = tokio::time::timeout(Duration::from_secs(5), future)
             .await
             .expect("must not hang");
@@ -581,7 +586,7 @@ mod tests {
 
     #[tokio::test]
     async fn set_result_unknown_completer() {
-        let job = Job::new(Uuid::new_v4(), vec![]);
+        let job = Job::new(Uuid::new_v4(), vec![], None);
         let addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
 
         let err = job.set_result(addr, worker_update(1.0)).unwrap_err();

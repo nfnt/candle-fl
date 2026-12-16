@@ -788,7 +788,6 @@ version = "0.1.0"
 dependencies = [
  "candle-core",
  "clap",
- "futures-util",
  "prost",
  "safetensors",
  "thiserror 2.0.21",

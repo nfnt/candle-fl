@@ -66,7 +66,7 @@ pub trait Strategy: Send + Sync + 'static {
     /// error -- there is nobody left to report a failure to.
     fn fit(
         &self,
-        job: &Job<'_>,
+        job: &Job,
         num_rounds: usize,
         updates: mpsc::Sender<RoundUpdate>,
     ) -> impl Future<Output = Result<(), Error>> + Send;

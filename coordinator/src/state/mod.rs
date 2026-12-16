@@ -1,22 +1,20 @@
-use std::{collections::HashMap, future::Future, net::SocketAddr, time::Duration};
+use std::{
+    collections::HashMap,
+    net::SocketAddr,
+    sync::{Arc, Mutex, MutexGuard},
+    time::Duration,
+};
 
 use candle_core::Tensor;
 use thiserror::Error;
-use tokio::{
-    sync::{mpsc, oneshot},
-    task,
-};
-use tracing::warn;
+use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
-use crate::{
-    candlefl::CoordinatorMessage,
-    state::{inmemory_state::InMemoryState, store::Store, worker::Worker},
-};
+pub use job::Job;
 
-mod inmemory_state;
+use crate::{candlefl::CoordinatorMessage, state::worker::Worker};
+
 mod job;
-mod store;
 mod worker;
 
 /// Metrics from one worker's local training run, mirroring
@@ -66,113 +64,14 @@ pub enum Error {
     NoResults,
 }
 
-#[derive(Clone, Debug)]
-pub struct Job<'a> {
-    job_id: Uuid,
-    state: &'a State,
-}
-
-impl<'a> Job<'a> {
-    /// A handle for `job_id` without registering it, so tests elsewhere in
-    /// the crate can check whether the actor still tracks a job -- e.g.
-    /// that cleanup after a run actually removed it -- via `get_weights`'s
-    /// `Error::UnknownJob` (removed/never added) vs. `Error::NoWorkers`
-    /// (still tracked, just with no workers).
-    #[cfg(test)]
-    pub(crate) const fn probe(state: &'a State, job_id: Uuid) -> Self {
-        Self { job_id, state }
-    }
-}
-
-impl Job<'_> {
-    #[must_use]
-    pub const fn id(&self) -> Uuid {
-        self.job_id
-    }
-
-    /// Get initial weights from a single worker.
-    ///
-    /// The initial weights can be used to ensure that each worker
-    /// starts training with the same weights.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the job is unknown, has no connected workers, or
-    /// the worker disconnects or times out before responding.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the coordinator's actor task has stopped running.
-    pub async fn get_weights(&self) -> Result<HashMap<String, Tensor>, Error> {
-        let (response, receiver) = oneshot::channel();
-        self.state
-            .sender
-            .send(Command::GetWeights {
-                job_id: self.job_id,
-                response,
-            })
-            .await
-            .expect("a running handler task");
-        receiver.await.expect("a response from the handler task")
-    }
-
-    /// Perform a single round of training on all workers associated with this job.
-    ///
-    /// Each worker will use the provided weights to train a model and return
-    /// the updated weights. The list of updated weights is then returned.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the job is unknown, has no connected workers, or
-    /// every worker disconnects, errors, or times out during the round.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the coordinator's actor task has stopped running.
-    pub async fn fit_round(
-        &self,
-        weights: HashMap<String, Tensor>,
-    ) -> Result<Vec<WorkerFitResult>, Error> {
-        let (response, receiver) = oneshot::channel();
-        self.state
-            .sender
-            .send(Command::FitRound {
-                job_id: self.job_id,
-                weights,
-                response,
-            })
-            .await
-            .expect("a running handler task");
-        receiver.await.expect("a response from the handler task")
-    }
-
-    /// Remove this job from the coordinator's state.
-    ///
-    /// Call this once done with the job, regardless of whether it
-    /// succeeded or failed -- without it, every job started via `add_job`
-    /// leaks for the lifetime of the coordinator process.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the coordinator's actor task has stopped running.
-    pub async fn remove(&self) {
-        let (response, receiver) = oneshot::channel();
-        self.state
-            .sender
-            .send(Command::RemoveJob {
-                job_id: self.job_id,
-                response,
-            })
-            .await
-            .expect("a running handler task");
-        receiver.await.expect("a response from the handler task");
-    }
-}
-
-/// The coordinator's actor handle: connected workers and running jobs.
+/// The coordinator's shared state: connected workers and running jobs.
 ///
-/// Cheap to clone -- every clone shares the same underlying actor task via
-/// its `mpsc::Sender`.
+/// Cheap to clone -- every clone shares the same underlying store. The lock
+/// around it is only ever held for synchronous bookkeeping, never across an
+/// `await`, so waiting on a slow worker doesn't block other callers.
+///
+/// Everything is kept in memory: nothing survives a restart, and it can't be
+/// shared between multiple instances of the coordinator.
 ///
 /// # Examples
 ///
@@ -193,9 +92,9 @@ impl Job<'_> {
 ///
 /// let (sender, mut receiver) = mpsc::channel(4);
 /// let addr = "127.0.0.1:1".parse().unwrap();
-/// state.add_worker(addr, sender).await;
+/// state.add_worker(addr, sender);
 ///
-/// let job = state.add_job(uuid::Uuid::new_v4()).await;
+/// let job = state.add_job(uuid::Uuid::new_v4());
 ///
 /// // Answer the coordinator's request for this worker's initial weights.
 /// let responder = {
@@ -206,7 +105,7 @@ impl Job<'_> {
 ///         let mut weights = HashMap::new();
 ///         weights.insert("a".to_string(), Tensor::new(vec![1.0, 1.0], &Device::Cpu)?);
 ///         let update = WorkerUpdate { weights, metrics: None };
-///         state.set_fit_result(job_id, addr, update).await
+///         state.set_fit_result(job_id, addr, update)
 ///     })
 /// };
 ///
@@ -217,73 +116,72 @@ impl Job<'_> {
 /// # Ok(())
 /// # }
 /// ```
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct State {
-    sender: mpsc::Sender<Command>,
+    inner: Arc<Mutex<Inner>>,
+    deadline: Option<Duration>,
+}
+
+#[derive(Default)]
+struct Inner {
+    workers: Vec<Worker>,
+    jobs: HashMap<Uuid, Arc<Job>>,
+}
+
+impl Inner {
+    /// Drop any worker whose outbound channel has already closed, so a
+    /// worker that disconnected doesn't keep being included in every future
+    /// job.
+    fn prune_disconnected(&mut self) {
+        self.workers.retain(|worker| !worker.sender().is_closed());
+    }
 }
 
 impl State {
-    /// A state backed by `InMemoryState`, with no per-request deadline: the
-    /// coordinator waits indefinitely for a worker that is still connected.
-    /// A disconnected worker is still detected and does not hang a round;
-    /// see `state::job::send_and_await`.
+    /// A state with no per-request deadline: the coordinator waits
+    /// indefinitely for a worker that is still connected. A disconnected
+    /// worker is still detected and does not hang a round; see
+    /// `state::job::send_and_await`.
     #[must_use]
     pub fn new() -> Self {
         Self::with_deadline(None)
     }
 
-    /// A state backed by `InMemoryState`, with an optional overall deadline
-    /// for a single worker request.
+    /// A state with an optional overall deadline for a single worker
+    /// request.
     #[must_use]
     pub fn with_deadline(deadline: Option<Duration>) -> Self {
-        Self::with_store(InMemoryState::new(), deadline)
-    }
-
-    /// A state backed by a custom `Store` (e.g. a fake used in tests).
-    pub fn with_store<S: Store + Send + 'static>(store: S, deadline: Option<Duration>) -> Self {
-        let (sender, receiver) = mpsc::channel(32);
-        task::spawn(handler(store, receiver, deadline));
-
-        Self { sender }
+        Self {
+            inner: Arc::default(),
+            deadline,
+        }
     }
 
     /// Register a newly connected worker.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the coordinator's actor task has stopped running.
-    pub async fn add_worker(&self, addr: SocketAddr, sender: mpsc::Sender<CoordinatorMessage>) {
-        let (response, receiver) = oneshot::channel();
-        self.sender
-            .send(Command::AddWorker {
-                addr,
-                sender,
-                response,
-            })
-            .await
-            .expect("a running handler task");
-        receiver.await.expect("a response from the handler task");
+    pub fn add_worker(&self, addr: SocketAddr, sender: mpsc::Sender<CoordinatorMessage>) {
+        let mut inner = self.lock();
+        inner.prune_disconnected();
+        inner.workers.push(Worker::new(addr, sender));
     }
 
     /// Start a new job under `job_id`, snapshotting the currently connected
     /// workers.
     ///
-    /// # Panics
-    ///
-    /// Panics if the coordinator's actor task has stopped running.
-    pub async fn add_job(&self, job_id: Uuid) -> Job<'_> {
-        let (response, receiver) = oneshot::channel();
-        self.sender
-            .send(Command::AddJob { job_id, response })
-            .await
-            .expect("a running handler task");
+    /// Call `remove_job` once done with it, regardless of whether it
+    /// succeeded or failed -- otherwise it leaks for the lifetime of the
+    /// coordinator process.
+    #[must_use]
+    pub fn add_job(&self, job_id: Uuid) -> Arc<Job> {
+        let mut inner = self.lock();
+        inner.prune_disconnected();
+        let job = Arc::new(Job::new(job_id, inner.workers.clone(), self.deadline));
+        inner.jobs.insert(job_id, Arc::clone(&job));
+        job
+    }
 
-        receiver.await.expect("a response from the handler task");
-
-        Job {
-            job_id,
-            state: self,
-        }
+    /// Stop tracking a job, so that responses to it are rejected from now on.
+    pub fn remove_job(&self, job_id: Uuid) {
+        self.lock().jobs.remove(&job_id);
     }
 
     /// Complete a pending worker request with its response.
@@ -293,155 +191,27 @@ impl State {
     /// Returns an error if the job is unknown, nothing is pending for
     /// `addr` (e.g. the coordinator already gave up on it), or the pending
     /// request was already completed or dropped.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the coordinator's actor task has stopped running.
-    pub async fn set_fit_result(
+    pub fn set_fit_result(
         &self,
         job_id: Uuid,
         addr: SocketAddr,
         update: WorkerUpdate,
     ) -> Result<(), Error> {
-        let (response, receiver) = oneshot::channel();
-        self.sender
-            .send(Command::SetFitResult {
-                job_id,
-                addr,
-                update,
-                response,
-            })
-            .await
-            .expect("a running handler task");
-        receiver.await.expect("a response from the handler task")
+        self.lock()
+            .jobs
+            .get(&job_id)
+            .ok_or(Error::UnknownJob(job_id))?
+            .set_result(addr, update)
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        self.inner.lock().expect("state lock")
     }
 }
 
 impl Default for State {
     fn default() -> Self {
         Self::new()
-    }
-}
-
-#[derive(Debug)]
-enum Command {
-    AddWorker {
-        addr: SocketAddr,
-        sender: mpsc::Sender<CoordinatorMessage>,
-        response: oneshot::Sender<()>,
-    },
-    AddJob {
-        job_id: Uuid,
-        response: oneshot::Sender<()>,
-    },
-    RemoveJob {
-        job_id: Uuid,
-        response: oneshot::Sender<()>,
-    },
-    GetWeights {
-        job_id: Uuid,
-        response: CommandResponse<HashMap<String, Tensor>>,
-    },
-    FitRound {
-        job_id: Uuid,
-        weights: HashMap<String, Tensor>,
-        response: CommandResponse<Vec<WorkerFitResult>>,
-    },
-    SetFitResult {
-        job_id: Uuid,
-        addr: SocketAddr,
-        update: WorkerUpdate,
-        response: CommandResponse<()>,
-    },
-}
-
-type CommandResponse<T> = oneshot::Sender<Result<T, Error>>;
-
-/// Send `value` on `response`, logging (rather than panicking) if the
-/// caller already gave up waiting for it.
-fn reply<T>(response: oneshot::Sender<T>, value: T) {
-    if response.send(value).is_err() {
-        warn!("failed to set response");
-    }
-}
-
-/// Register `job_id`'s outcome future on the actor's own runtime and
-/// forward its result to `response` once it resolves. `future` is
-/// `'static` and owns everything it needs (see `job::Job::start_get_weights`
-/// / `start_fit_round`), so this doesn't hold the store borrowed while it
-/// runs -- the actor loop is free to handle the next command immediately.
-fn spawn_reply<T: Send + 'static>(
-    future: impl Future<Output = Result<T, Error>> + Send + 'static,
-    response: CommandResponse<T>,
-) {
-    task::spawn(async move {
-        reply(response, future.await);
-    });
-}
-
-async fn handler<S: Store>(
-    mut store: S,
-    mut receiver: mpsc::Receiver<Command>,
-    deadline: Option<Duration>,
-) {
-    // To unblock the loop, functions return immediately and use
-    // response handlers to set the result of the operation.
-    while let Some(command) = receiver.recv().await {
-        match command {
-            Command::AddWorker {
-                addr,
-                sender,
-                response,
-            } => {
-                store.add_worker(Worker::new(addr, sender));
-                reply(response, ());
-            }
-            Command::AddJob { job_id, response } => {
-                store.prune_disconnected();
-                store.insert_job(job::Job::new(job_id, store.workers()));
-                reply(response, ());
-            }
-            Command::RemoveJob { job_id, response } => {
-                store.remove_job(job_id);
-                reply(response, ());
-            }
-            Command::GetWeights { job_id, response } => {
-                let Some(job) = store.job_mut(job_id) else {
-                    reply(response, Err(Error::UnknownJob(job_id)));
-                    continue;
-                };
-                match job.start_get_weights(deadline) {
-                    Ok(future) => spawn_reply(future, response),
-                    Err(e) => reply(response, Err(e)),
-                }
-            }
-            Command::FitRound {
-                job_id,
-                weights,
-                response,
-            } => {
-                let Some(job) = store.job_mut(job_id) else {
-                    reply(response, Err(Error::UnknownJob(job_id)));
-                    continue;
-                };
-                match job.start_fit_round(&weights, deadline) {
-                    Ok(future) => spawn_reply(future, response),
-                    Err(e) => reply(response, Err(e)),
-                }
-            }
-            Command::SetFitResult {
-                job_id,
-                addr,
-                update,
-                response,
-            } => {
-                let result = store.job_mut(job_id).map_or_else(
-                    || Err(Error::UnknownJob(job_id)),
-                    |job| job.set_result(addr, update),
-                );
-                reply(response, result);
-            }
-        }
     }
 }
 
@@ -470,36 +240,6 @@ mod tests {
         }
     }
 
-    // A `Job` handle for a job_id the state doesn't know about, to exercise
-    // the `UnknownJob` paths without needing a real job to already exist.
-    fn unknown_job(state: &State) -> Job<'_> {
-        Job {
-            job_id: Uuid::new_v4(),
-            state,
-        }
-    }
-
-    #[tokio::test]
-    async fn get_weights_unknown_job_errors() {
-        let state = State::new();
-
-        let err = unknown_job(&state).get_weights().await.unwrap_err();
-
-        assert!(matches!(err, Error::UnknownJob(_)));
-    }
-
-    #[tokio::test]
-    async fn fit_round_unknown_job_errors() {
-        let state = State::new();
-
-        let err = unknown_job(&state)
-            .fit_round(tensor_map(1.0))
-            .await
-            .unwrap_err();
-
-        assert!(matches!(err, Error::UnknownJob(_)));
-    }
-
     #[tokio::test]
     async fn set_fit_result_unknown_job_errors() {
         let state = State::new();
@@ -507,7 +247,6 @@ mod tests {
 
         let err = state
             .set_fit_result(Uuid::new_v4(), addr, worker_update(1.0))
-            .await
             .unwrap_err();
 
         assert!(matches!(err, Error::UnknownJob(_)));
@@ -520,11 +259,10 @@ mod tests {
 
         // A job exists, but nothing is pending for this address (no worker
         // was ever asked to respond).
-        let job = state.add_job(Uuid::new_v4()).await;
+        let job = state.add_job(Uuid::new_v4());
 
         let err = state
             .set_fit_result(job.id(), addr, worker_update(1.0))
-            .await
             .unwrap_err();
 
         assert!(matches!(err, Error::UnknownCompleter(a) if a == addr));
@@ -533,23 +271,25 @@ mod tests {
     #[tokio::test]
     async fn remove_job_makes_it_unknown() {
         let state = State::new();
-        let job = state.add_job(Uuid::new_v4()).await;
+        let job = state.add_job(Uuid::new_v4());
 
-        job.remove().await;
+        state.remove_job(job.id());
 
-        let err = job.get_weights().await.unwrap_err();
+        let err = state
+            .set_fit_result(job.id(), "127.0.0.1:1".parse().unwrap(), worker_update(1.0))
+            .unwrap_err();
         assert!(matches!(err, Error::UnknownJob(id) if id == job.id()));
     }
 
     #[tokio::test]
-    async fn get_weights_end_to_end_through_the_actor() {
+    async fn get_weights_end_to_end() {
         let state = State::new();
 
         let (sender, mut receiver) = mpsc::channel(4);
         let addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
-        state.add_worker(addr, sender).await;
+        state.add_worker(addr, sender);
 
-        let job = state.add_job(Uuid::new_v4()).await;
+        let job = state.add_job(Uuid::new_v4());
 
         let responder = tokio::spawn({
             let state = state.clone();
@@ -562,7 +302,6 @@ mod tests {
                 ));
                 state
                     .set_fit_result(job_id, addr, worker_update(1.0))
-                    .await
                     .unwrap();
             }
         });
@@ -579,6 +318,24 @@ mod tests {
         );
     }
 
+    #[test]
+    fn add_worker_prunes_disconnected_workers() {
+        let state = State::new();
+
+        let (dead_sender, dead_receiver) = mpsc::channel(1);
+        drop(dead_receiver);
+        state.add_worker("127.0.0.1:1".parse().unwrap(), dead_sender);
+
+        // Keep the receiver alive: dropping it is what marks a worker as
+        // disconnected.
+        let (live_sender, _live_receiver) = mpsc::channel(1);
+        let live_addr: SocketAddr = "127.0.0.1:2".parse().unwrap();
+        state.add_worker(live_addr, live_sender);
+
+        let addrs: Vec<_> = state.lock().workers.iter().map(Worker::addr).collect();
+        assert_eq!(addrs, vec![live_addr]);
+    }
+
     #[tokio::test]
     async fn add_job_prunes_disconnected_workers_from_the_snapshot() {
         let state = State::new();
@@ -587,14 +344,14 @@ mod tests {
         let (dead_sender, dead_receiver) = mpsc::channel::<CoordinatorMessage>(1);
         drop(dead_receiver);
         let dead_addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
-        state.add_worker(dead_addr, dead_sender).await;
+        state.add_worker(dead_addr, dead_sender);
 
         // A live worker, added after the dead one.
         let (live_sender, mut live_receiver) = mpsc::channel(4);
         let live_addr: SocketAddr = "127.0.0.1:2".parse().unwrap();
-        state.add_worker(live_addr, live_sender).await;
+        state.add_worker(live_addr, live_sender);
 
-        let job = state.add_job(Uuid::new_v4()).await;
+        let job = state.add_job(Uuid::new_v4());
 
         // If the dead worker were still first in the snapshot,
         // 'get_weights' would target it and fail with
@@ -606,7 +363,6 @@ mod tests {
                 live_receiver.recv().await.expect("a WeightsRequest");
                 state
                     .set_fit_result(job_id, live_addr, worker_update(1.0))
-                    .await
                     .unwrap();
             }
         });

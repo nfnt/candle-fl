@@ -112,7 +112,7 @@ mod tests {
     impl Strategy for ScriptedStrategy {
         async fn fit(
             &self,
-            job: &Job<'_>,
+            job: &Job,
             _num_rounds: usize,
             updates: mpsc::Sender<RoundUpdate>,
         ) -> Result<(), Error> {
@@ -286,7 +286,7 @@ mod tests {
     impl Strategy for BlockingStrategy {
         async fn fit(
             &self,
-            _job: &Job<'_>,
+            _job: &Job,
             _num_rounds: usize,
             _updates: mpsc::Sender<RoundUpdate>,
         ) -> Result<(), Error> {

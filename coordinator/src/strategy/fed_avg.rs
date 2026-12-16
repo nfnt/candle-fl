@@ -49,12 +49,12 @@ impl Strategy for FedAvg {
     ///
     /// let (sender, mut receiver) = mpsc::channel(4);
     /// let addr = "127.0.0.1:1".parse().unwrap();
-    /// state.add_worker(addr, sender).await;
+    /// state.add_worker(addr, sender);
     ///
     /// // In a real coordinator, 'Runner' creates and removes the job around
     /// // a strategy's 'fit' call; here there's no 'Runner' involved, so the
     /// // example does that itself.
-    /// let job = state.add_job(uuid::Uuid::new_v4()).await;
+    /// let job = state.add_job(uuid::Uuid::new_v4());
     ///
     /// let responder = {
     ///     let state = state.clone();
@@ -68,7 +68,7 @@ impl Strategy for FedAvg {
     ///         let mut weights = HashMap::new();
     ///         weights.insert("a".to_string(), Tensor::new(vec![1.0, 1.0], &Device::Cpu)?);
     ///         let update = WorkerUpdate { weights, metrics: None };
-    ///         state.set_fit_result(job_id, addr, update).await
+    ///         state.set_fit_result(job_id, addr, update)
     ///     })
     /// };
     ///
@@ -81,13 +81,13 @@ impl Strategy for FedAvg {
     /// assert_eq!(update.round, 0);
     /// assert_eq!(update.weights.get("a").unwrap().to_vec1::<f64>()?, vec![1.0, 1.0]);
     ///
-    /// job.remove().await;
+    /// state.remove_job(job.id());
     /// # Ok(())
     /// # }
     /// ```
     async fn fit(
         &self,
-        job: &Job<'_>,
+        job: &Job,
         num_rounds: usize,
         updates: mpsc::Sender<RoundUpdate>,
     ) -> Result<(), Error> {
@@ -125,7 +125,7 @@ async fn send_update(
 }
 
 async fn run_rounds(
-    job: &Job<'_>,
+    job: &Job,
     num_rounds: usize,
     updates: mpsc::Sender<RoundUpdate>,
 ) -> Result<(), StateError> {
@@ -139,7 +139,7 @@ async fn run_rounds(
 
     for round in 0..num_rounds {
         info!(job_id = %job.id(), "starting round {}", round + 1);
-        let results = job.fit_round(weights.clone()).await?;
+        let results = job.fit_round(&weights).await?;
 
         let metrics = round_metrics(&results);
         weights = average_weights(contributions(job.id(), results))?;
@@ -760,7 +760,7 @@ mod tests {
     #[tokio::test]
     async fn fit_no_workers_errors() {
         let state = State::new();
-        let job = state.add_job(Uuid::new_v4()).await;
+        let job = state.add_job(Uuid::new_v4());
         let strategy = FedAvg::new();
         let (updates_tx, _updates_rx) = mpsc::channel(4);
 
@@ -774,9 +774,9 @@ mod tests {
         let state = State::new();
         let (sender, mut receiver) = mpsc::channel(4);
         let addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
-        state.add_worker(addr, sender).await;
+        state.add_worker(addr, sender);
 
-        let job = state.add_job(Uuid::new_v4()).await;
+        let job = state.add_job(Uuid::new_v4());
         let job_id = job.id();
 
         let responder_state = state.clone();
@@ -785,7 +785,6 @@ mod tests {
             assert_eq!(job_id_of(&message), job_id);
             responder_state
                 .set_fit_result(job_id, addr, worker_update(1.0))
-                .await
                 .unwrap();
         });
 
@@ -813,9 +812,9 @@ mod tests {
         let state = State::new();
         let (sender, mut receiver) = mpsc::channel(4);
         let addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
-        state.add_worker(addr, sender).await;
+        state.add_worker(addr, sender);
 
-        let job = state.add_job(Uuid::new_v4()).await;
+        let job = state.add_job(Uuid::new_v4());
         let job_id = job.id();
 
         let responder_state = state.clone();
@@ -829,7 +828,6 @@ mod tests {
                 assert_eq!(job_id_of(&message), job_id);
                 responder_state
                     .set_fit_result(job_id, addr, worker_update_with_metrics(2.0, 0.5, 100))
-                    .await
                     .unwrap();
             }
         });
@@ -876,9 +874,9 @@ mod tests {
         let state = State::new();
         let (sender, mut receiver) = mpsc::channel(4);
         let addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
-        state.add_worker(addr, sender).await;
+        state.add_worker(addr, sender);
 
-        let job = state.add_job(Uuid::new_v4()).await;
+        let job = state.add_job(Uuid::new_v4());
         let job_id = job.id();
 
         let (updates_tx, updates_rx) = mpsc::channel(4);
@@ -897,7 +895,6 @@ mod tests {
             assert_eq!(job_id_of(&message), job_id);
             responder_state
                 .set_fit_result(job_id, addr, worker_update(1.0))
-                .await
                 .unwrap();
 
             drop(updates_rx);
@@ -906,7 +903,6 @@ mod tests {
             assert_eq!(job_id_of(&message), job_id);
             responder_state
                 .set_fit_result(job_id, addr, worker_update(1.0))
-                .await
                 .unwrap();
         });
 

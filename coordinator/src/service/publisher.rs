@@ -56,7 +56,6 @@ impl Publisher for PublisherService {
                                 metrics: None,
                             },
                         )
-                        .await
                         .map_err(|e| Status::from_error(Box::new(e)))?;
                 }
                 worker_message::Message::FitResponse(fit_response) => {
@@ -79,7 +78,6 @@ impl Publisher for PublisherService {
 
                     self.state
                         .set_fit_result(job_id, addr, WorkerUpdate { weights, metrics })
-                        .await
                         .map_err(|e| Status::from_error(Box::new(e)))?;
                 }
             }
