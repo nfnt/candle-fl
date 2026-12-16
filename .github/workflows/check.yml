@@ -16,6 +16,16 @@ permissions:
 jobs:
   check:
     runs-on: ubuntu-latest
+    services:
+      redis:
+        image: redis:8
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 5
     steps:
       - uses: actions/checkout@v7
       - uses: actions/cache@v6
@@ -40,6 +50,14 @@ jobs:
       - name: cargo test --doc
         # '--all-targets' above skips doc tests; run them separately.
         run: cargo test --workspace --doc --locked
+      - name: cargo test (Redis)
+        run: cargo test -p coordinator --lib --locked -- --ignored
+        env:
+          REDIS_URL: redis://127.0.0.1:6379
+      - name: cargo clippy (without default features)
+        run: cargo clippy -p coordinator --all-targets --no-default-features --locked -- -D warnings
+      - name: cargo test (without default features)
+        run: cargo test -p coordinator --all-targets --no-default-features --locked
 
   deny:
     runs-on: ubuntu-latest
