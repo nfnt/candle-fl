@@ -1,3 +1,5 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use candle_core::{D, DType, Device, Error, safetensors::Load};
 use candle_nn::{AdamW, Module, Optimizer, ParamsAdamW, VarBuilder, VarMap, loss, ops};
 use safetensors::SafeTensors;
@@ -54,8 +56,9 @@ fn prepare_model(dev: &Device) -> Result<(VarMap, LeNet), Error> {
 ///
 /// # Errors
 ///
-/// Returns an error if `weights` is missing a parameter the model needs,
-/// or a tensor operation during the forward/backward pass fails.
+/// Returns an error if `stop` was set before the training ended, `weights` is
+/// missing a parameter the model needs, or a tensor operation during the
+/// forward/backward pass fails.
 ///
 /// # Panics
 ///
@@ -64,6 +67,7 @@ fn train(
     weights: &SafeTensors,
     data: &Dataloader,
     dev: &Device,
+    stop: &AtomicBool,
 ) -> Result<(VarMap, FitMetrics), Error> {
     info!("starting training");
 
@@ -89,6 +93,10 @@ fn train(
     let mut total: u64 = 0;
 
     for batch in data {
+        if stop.load(Ordering::Relaxed) {
+            return Err(Error::Msg("the training was stopped".to_string()));
+        }
+
         let (inputs, targets) = batch?;
         let logits = model.forward(&inputs)?;
         let logits_softmax = ops::log_softmax(&logits, D::Minus1)?;
@@ -137,10 +145,18 @@ pub trait Trainer: Send + Sync + 'static {
     /// Train on local data starting from `weights`, returning the updated
     /// weights and this run's metrics.
     ///
+    /// `stop` is set once the result isn't needed anymore. Training should
+    /// then end soon, with an error.
+    ///
     /// # Errors
     ///
     /// Returns an error if training fails.
-    fn train(&self, weights: &SafeTensors, dev: &Device) -> Result<(VarMap, FitMetrics), Error>;
+    fn train(
+        &self,
+        weights: &SafeTensors,
+        dev: &Device,
+        stop: &AtomicBool,
+    ) -> Result<(VarMap, FitMetrics), Error>;
 }
 
 /// The real trainer used by the `worker` binary: `LeNet` on the full
@@ -157,9 +173,14 @@ impl Trainer for FashionMnistTrainer {
         prepare_model(dev).map(|(varmap, _model)| varmap)
     }
 
-    fn train(&self, weights: &SafeTensors, dev: &Device) -> Result<(VarMap, FitMetrics), Error> {
+    fn train(
+        &self,
+        weights: &SafeTensors,
+        dev: &Device,
+        stop: &AtomicBool,
+    ) -> Result<(VarMap, FitMetrics), Error> {
         let data = prepare_data(dev)?;
-        train(weights, &data, dev)
+        train(weights, &data, dev, stop)
     }
 }
 
@@ -233,7 +254,7 @@ mod tests {
 
         let data = synthetic_data(16, 8);
 
-        let (result, metrics) = train(&initial, &data, &dev).unwrap();
+        let (result, metrics) = train(&initial, &data, &dev, &AtomicBool::new(false)).unwrap();
 
         // 16 examples across two batches of 8 -- the per-batch means must
         // have been weighted by batch size, not just summed, for this to
@@ -289,7 +310,22 @@ mod tests {
 
         // 'train' must return an error for the missing key, not panic --
         // it's driven by untrusted, network-supplied weights.
-        let result = train(&weights, &loader, &dev);
+        let result = train(&weights, &loader, &dev, &AtomicBool::new(false));
+
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn train_ends_when_stopped() {
+        let bytes = initial_weights_bytes();
+        let weights = SafeTensors::deserialize(&bytes).unwrap();
+
+        let result = train(
+            &weights,
+            &synthetic_data(4, 4),
+            &Device::Cpu,
+            &AtomicBool::new(true),
+        );
 
         assert!(result.is_err());
     }

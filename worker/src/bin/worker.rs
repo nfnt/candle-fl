@@ -2,16 +2,25 @@ use std::time::Duration;
 
 use clap::Parser;
 use tokio::task;
-use tonic::transport::{Channel, Uri};
-use tracing::{debug, info};
+use tonic::{
+    Status, Streaming,
+    transport::{Channel, Uri},
+};
+use tracing::{info, warn};
+use uuid::Uuid;
 use worker::{
     candlefl::{
-        self, WorkerMessage, publisher_client::PublisherClient, subscriber_client::SubscriberClient,
+        CoordinatorMessage, SubscribeRequest, WorkerMessage, coordinator_message,
+        publisher_client::PublisherClient, subscriber_client::SubscriberClient,
     },
-    handler::{handle_fit_request, handle_weights_request},
+    handler::Handler,
     ml::FashionMnistTrainer,
     select_device,
 };
+
+const MIN_RECONNECT_DELAY: Duration = Duration::from_secs(1);
+// Well below the time that a restarted coordinator waits for its workers.
+const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(10);
 
 #[derive(Parser)]
 #[command(version)]
@@ -37,72 +46,111 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .http2_keep_alive_interval(Duration::from_secs(30))
         .keep_alive_timeout(Duration::from_secs(20))
         .keep_alive_while_idle(true)
+        .connect_timeout(Duration::from_secs(10))
         .connect()
         .await?;
-    let mut stream = SubscriberClient::new(channel.clone())
-        .subscribe(())
-        .await?
-        .into_inner();
-
     info!(%uri, "connected to coordinator");
 
-    let dev = select_device()?;
+    // A restarted worker has no result to send again, so there's no need to
+    // recognize it as the same worker.
+    let worker_id = Uuid::new_v4();
+    let handler = Handler::new(FashionMnistTrainer, select_device()?, worker_id);
 
-    // In production code we need to handle stream disconnections by retrying
-    // if a connection is dropped. This isn't done here.
-    //
-    // Related, deliberately out-of-scope gap: a worker that's still
-    // connected but internally wedged (e.g. stuck in a training step) is
-    // indistinguishable to the coordinator from one that's just slow --
-    // there's no heartbeat in the protocol. See the doc comment on
-    // 'coordinator::state::job' for what disconnects the coordinator *does*
-    // detect, and why a fixed timeout isn't a safe substitute here.
-    while let Some(message) = stream.message().await? {
-        let Some(message) = message.message else {
+    let mut delay = MIN_RECONNECT_DELAY;
+    loop {
+        match subscribe(&channel, worker_id).await {
+            Ok(stream) => {
+                info!(%worker_id, "subscribed to coordinator");
+                delay = MIN_RECONNECT_DELAY;
+                let status = handle_messages(stream, &channel, &handler).await;
+                warn!(reason = status.message(), "lost connection to coordinator");
+            }
+            Err(status) => {
+                warn!(
+                    reason = status.message(),
+                    "failed to subscribe to coordinator"
+                );
+            }
+        }
+
+        tokio::time::sleep(delay).await;
+        delay = (delay * 2).min(MAX_RECONNECT_DELAY);
+    }
+}
+
+async fn subscribe(
+    channel: &Channel,
+    worker_id: Uuid,
+) -> Result<Streaming<CoordinatorMessage>, Status> {
+    let request = SubscribeRequest {
+        worker_id: worker_id.into(),
+    };
+    let response = SubscriberClient::new(channel.clone())
+        .subscribe(request)
+        .await?;
+    Ok(response.into_inner())
+}
+
+/// Handle the coordinator's messages until the connection is lost, returning
+/// the reason.
+///
+/// Training continues in the background when that happens: the coordinator
+/// requests the same round again if it still needs the result, see `Handler`.
+///
+/// A known gap is that a worker that's still connected but internally wedged
+/// (e.g. stuck in a training step) is indistinguishable to the coordinator
+/// from one that's just slow -- there's no heartbeat in the protocol. See the
+/// doc comment on `coordinator::state::job` for what disconnects the
+/// coordinator *does* detect, and why a fixed timeout isn't a safe substitute.
+async fn handle_messages(
+    mut stream: Streaming<CoordinatorMessage>,
+    channel: &Channel,
+    handler: &Handler<FashionMnistTrainer>,
+) -> Status {
+    loop {
+        let message = match stream.message().await {
+            Ok(Some(message)) => message.message,
+            Ok(None) => return Status::unavailable("the coordinator closed the stream"),
+            Err(status) => return status,
+        };
+        let Some(message) = message else {
             continue;
         };
 
-        match message {
-            candlefl::coordinator_message::Message::WeightsRequest(weights_request) => {
-                info!(job_id = %weights_request.job_id, "received WeightsRequest");
+        let channel = channel.clone();
+        let handler = handler.clone();
 
-                let channel = channel.clone();
-                let dev = dev.clone();
-                let job_id = weights_request.job_id;
+        match message {
+            coordinator_message::Message::WeightsRequest(request) => {
+                let job_id = request.job_id.clone();
+                info!(job_id, "received WeightsRequest");
 
                 task::spawn(async move {
-                    match handle_weights_request(FashionMnistTrainer, dev, job_id.clone()).await {
+                    match handler.weights(request).await {
                         Ok(message) => send(channel, message, &job_id, "WeightsResponse").await,
-                        Err(e) => debug!(%job_id, "failed to prepare model: {}", e),
+                        Err(e) => warn!(job_id, "failed to prepare model: {e}"),
                     }
                 });
             }
-            candlefl::coordinator_message::Message::FitRequest(fit_request) => {
-                info!(job_id = %fit_request.job_id, "received FitRequest");
-
-                let channel = channel.clone();
-                let dev = dev.clone();
-                let job_id = fit_request.job_id;
-                let weights = fit_request.weights;
+            coordinator_message::Message::FitRequest(request) => {
+                let job_id = request.job_id.clone();
+                info!(job_id, "received FitRequest");
 
                 task::spawn(async move {
-                    match handle_fit_request(FashionMnistTrainer, dev, job_id.clone(), weights)
-                        .await
-                    {
-                        Ok(message) => send(channel, message, &job_id, "FitResponse").await,
-                        Err(e) => debug!(%job_id, "failed to train model: {}", e),
+                    match handler.fit(request).await {
+                        Ok(Some(message)) => send(channel, message, &job_id, "FitResponse").await,
+                        Ok(None) => {}
+                        Err(e) => warn!(job_id, "failed to train model: {e}"),
                     }
                 });
             }
         }
     }
-
-    Ok(())
 }
 
 async fn send(channel: Channel, message: WorkerMessage, job_id: &str, kind: &str) {
     match PublisherClient::new(channel).publish(message).await {
         Ok(_) => info!(%job_id, "sent {}", kind),
-        Err(status) => debug!(%job_id, "failed to send {}: {}", kind, status),
+        Err(status) => warn!(%job_id, "failed to send {}: {}", kind, status),
     }
 }

@@ -3,11 +3,11 @@ use std::collections::HashMap;
 use candle_core::{DType, Device, Tensor, safetensors::load_buffer};
 use tonic::{Request, Response, Status};
 use tracing::{debug, warn};
-use uuid::Uuid;
 
 use crate::{
     candlefl::{self, WorkerMessage, publisher_server::Publisher, worker_message},
-    state::{FitMetrics, State, WorkerUpdate},
+    service::parse_id,
+    state::{FitMetrics, RequestId, State, WorkerUpdate},
 };
 
 /// The most examples a worker can plausibly train on in one round.
@@ -30,46 +30,52 @@ impl PublisherService {
 #[tonic::async_trait]
 impl Publisher for PublisherService {
     async fn publish(&self, request: Request<WorkerMessage>) -> Result<Response<()>, Status> {
-        let addr = request
-            .remote_addr()
-            .ok_or_else(|| Status::internal("missing remote address"))?;
-
         let Some(message) = request.into_inner().message else {
             return Ok(Response::new(()));
         };
 
         // Both responses carry a job's weights; only a 'FitResponse' has
         // metrics, as there's no training behind a 'WeightsResponse'.
-        let (kind, job_id, weights, metrics) = match message {
-            worker_message::Message::WeightsResponse(response) => {
-                ("WeightsResponse", response.job_id, response.weights, None)
-            }
+        let (kind, job_id, round_id, worker_id, weights, metrics) = match message {
+            worker_message::Message::WeightsResponse(response) => (
+                "WeightsResponse",
+                response.job_id,
+                response.round_id,
+                response.worker_id,
+                response.weights,
+                None,
+            ),
             worker_message::Message::FitResponse(response) => (
                 "FitResponse",
                 response.job_id,
+                response.round_id,
+                response.worker_id,
                 response.weights,
                 response.metrics,
             ),
         };
-        debug!(%addr, job_id, "received {kind}");
+        debug!(worker_id, job_id, round_id, "received {kind}");
 
-        let job_id = Uuid::parse_str(&job_id)
-            .map_err(|_| Status::invalid_argument(format!("invalid job ID {job_id}")))?;
+        let request = RequestId {
+            job_id: parse_id("job", &job_id)?,
+            round_id: parse_id("round", &round_id)?,
+            worker_id: parse_id("worker", &worker_id)?,
+        };
         let update = match to_worker_update(&weights, metrics) {
             Ok(update) => update,
             Err(status) => {
                 // The worker won't respond again, so don't leave the job
                 // waiting for it.
                 let reason = status.message().to_string();
-                if let Err(error) = self.state.reject_fit_result(job_id, addr, reason) {
-                    warn!(%job_id, %addr, %error, "invalid {kind} doesn't belong to a request");
+                if let Err(error) = self.state.reject_fit_result(request, reason) {
+                    warn!(?request, %error, "invalid {kind} doesn't belong to a request");
                 }
                 return Err(status);
             }
         };
 
         self.state
-            .set_fit_result(job_id, addr, update)
+            .set_fit_result(request, update)
             .map_err(|e| Status::from_error(Box::new(e)))?;
 
         Ok(Response::new(()))
@@ -151,19 +157,40 @@ mod tests {
     use std::time::Duration;
 
     use tokio::sync::mpsc;
-    use tonic::transport::server::TcpConnectInfo;
+    use uuid::Uuid;
 
     use super::*;
-    use crate::candlefl::{FitResponse, WeightsResponse};
-    use crate::test_util::tensor_map;
+    use crate::{
+        candlefl::FitResponse,
+        test_util::{request_id, tensor_map},
+    };
 
-    fn with_remote_addr<T>(message: T, addr: &str) -> Request<T> {
-        let mut request = Request::new(message);
-        request.extensions_mut().insert(TcpConnectInfo {
-            local_addr: None,
-            remote_addr: Some(addr.parse().unwrap()),
-        });
-        request
+    fn fit_response(
+        request: RequestId,
+        weights: Vec<u8>,
+        metrics: Option<candlefl::FitMetrics>,
+    ) -> Request<WorkerMessage> {
+        Request::new(WorkerMessage {
+            message: Some(worker_message::Message::FitResponse(FitResponse {
+                job_id: request.job_id.to_string(),
+                round_id: request.round_id.to_string(),
+                worker_id: request.worker_id.to_string(),
+                weights,
+                metrics,
+            })),
+        })
+    }
+
+    fn random_request() -> RequestId {
+        RequestId {
+            job_id: Uuid::new_v4(),
+            round_id: Uuid::new_v4(),
+            worker_id: Uuid::new_v4(),
+        }
+    }
+
+    fn serialized(value: f64) -> Vec<u8> {
+        safetensors::serialize(&tensor_map(value), None).unwrap()
     }
 
     #[test]
@@ -187,51 +214,32 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn publish_missing_remote_addr_errors_instead_of_panicking() {
+    async fn publish_invalid_ids_are_invalid_arguments() {
         let service = PublisherService::new(State::new());
-        let request = Request::new(WorkerMessage {
-            message: Some(worker_message::Message::WeightsResponse(WeightsResponse {
-                job_id: Uuid::new_v4().to_string(),
-                weights: vec![],
-            })),
-        });
 
-        let status = service.publish(request).await.unwrap_err();
+        for invalid in ["job_id", "round_id", "worker_id"] {
+            let mut request = fit_response(random_request(), serialized(1.0), None);
+            let Some(worker_message::Message::FitResponse(response)) =
+                &mut request.get_mut().message
+            else {
+                unreachable!();
+            };
+            match invalid {
+                "job_id" => response.job_id = "not-a-uuid".to_string(),
+                "round_id" => response.round_id = "not-a-uuid".to_string(),
+                _ => response.worker_id.clear(),
+            }
 
-        assert_eq!(status.code(), tonic::Code::Internal);
-    }
+            let status = service.publish(request).await.unwrap_err();
 
-    #[tokio::test]
-    async fn publish_invalid_job_id_is_invalid_argument() {
-        let service = PublisherService::new(State::new());
-        let request = with_remote_addr(
-            WorkerMessage {
-                message: Some(worker_message::Message::FitResponse(FitResponse {
-                    job_id: "not-a-uuid".to_string(),
-                    weights: vec![],
-                    metrics: None,
-                })),
-            },
-            "127.0.0.1:1",
-        );
-
-        let status = service.publish(request).await.unwrap_err();
-
-        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+            assert_eq!(status.code(), tonic::Code::InvalidArgument, "{invalid}");
+        }
     }
 
     #[tokio::test]
     async fn publish_invalid_weights_is_invalid_argument() {
         let service = PublisherService::new(State::new());
-        let request = with_remote_addr(
-            WorkerMessage {
-                message: Some(worker_message::Message::WeightsResponse(WeightsResponse {
-                    job_id: Uuid::new_v4().to_string(),
-                    weights: b"not safetensors".to_vec(),
-                })),
-            },
-            "127.0.0.1:1",
-        );
+        let request = fit_response(random_request(), b"not safetensors".to_vec(), None);
 
         let status = service.publish(request).await.unwrap_err();
 
@@ -240,19 +248,8 @@ mod tests {
 
     #[tokio::test]
     async fn publish_unknown_job_surfaces_as_status() {
-        // The job ID parses fine but was never created, exercising the
-        // 'set_fit_result' -> 'Status::from_error' path.
         let service = PublisherService::new(State::new());
-        let request = with_remote_addr(
-            WorkerMessage {
-                message: Some(worker_message::Message::FitResponse(FitResponse {
-                    job_id: Uuid::new_v4().to_string(),
-                    weights: safetensors::serialize(&tensor_map(1.0), None).unwrap(),
-                    metrics: None,
-                })),
-            },
-            "127.0.0.1:1",
-        );
+        let request = fit_response(random_request(), serialized(1.0), None);
 
         let status = service.publish(request).await.unwrap_err();
 
@@ -262,18 +259,13 @@ mod tests {
     #[tokio::test]
     async fn publish_nan_loss_is_invalid_argument() {
         let service = PublisherService::new(State::new());
-        let request = with_remote_addr(
-            WorkerMessage {
-                message: Some(worker_message::Message::FitResponse(FitResponse {
-                    job_id: Uuid::new_v4().to_string(),
-                    weights: safetensors::serialize(&tensor_map(1.0), None).unwrap(),
-                    metrics: Some(candlefl::FitMetrics {
-                        loss: f32::NAN,
-                        num_examples: 1,
-                    }),
-                })),
-            },
-            "127.0.0.1:1",
+        let request = fit_response(
+            random_request(),
+            serialized(1.0),
+            Some(candlefl::FitMetrics {
+                loss: f32::NAN,
+                num_examples: 1,
+            }),
         );
 
         let status = service.publish(request).await.unwrap_err();
@@ -284,18 +276,13 @@ mod tests {
     #[tokio::test]
     async fn publish_negative_loss_is_invalid_argument() {
         let service = PublisherService::new(State::new());
-        let request = with_remote_addr(
-            WorkerMessage {
-                message: Some(worker_message::Message::FitResponse(FitResponse {
-                    job_id: Uuid::new_v4().to_string(),
-                    weights: safetensors::serialize(&tensor_map(1.0), None).unwrap(),
-                    metrics: Some(candlefl::FitMetrics {
-                        loss: -1.0,
-                        num_examples: 1,
-                    }),
-                })),
-            },
-            "127.0.0.1:1",
+        let request = fit_response(
+            random_request(),
+            serialized(1.0),
+            Some(candlefl::FitMetrics {
+                loss: -1.0,
+                num_examples: 1,
+            }),
         );
 
         let status = service.publish(request).await.unwrap_err();
@@ -332,50 +319,39 @@ mod tests {
     #[tokio::test]
     async fn publish_invalid_response_fails_only_that_worker() {
         let state = State::new();
-        let mut receivers = Vec::new();
-        for addr in ["127.0.0.1:1", "127.0.0.1:2"] {
+        let mut workers = Vec::new();
+        for value in [f64::NAN, 2.0] {
+            let id = Uuid::new_v4();
             let (sender, receiver) = mpsc::channel(1);
-            state.add_worker(addr.parse().unwrap(), sender);
-            receivers.push(receiver);
+            state.add_worker(id, "127.0.0.1:1".parse().unwrap(), sender);
+            workers.push((id, receiver, value));
         }
+        let valid_id = workers[1].0;
         let job = state.add_job(Uuid::new_v4());
         let service = PublisherService::new(state);
 
-        let respond = |addr, value| {
-            with_remote_addr(
-                WorkerMessage {
-                    message: Some(worker_message::Message::FitResponse(FitResponse {
-                        job_id: job.id().to_string(),
-                        weights: safetensors::serialize(&tensor_map(value), None).unwrap(),
-                        metrics: None,
-                    })),
-                },
-                addr,
-            )
-        };
         let responses = async {
-            for receiver in &mut receivers {
-                receiver.recv().await.expect("a FitRequest");
+            for (id, receiver, value) in &mut workers {
+                let message = receiver.recv().await.expect("a FitRequest");
+                let request = request_id(&message, *id);
+                let result = service
+                    .publish(fit_response(request, serialized(*value), None))
+                    .await;
+                assert_eq!(result.is_ok(), value.is_finite());
             }
-            let status = service
-                .publish(respond("127.0.0.1:1", f64::NAN))
-                .await
-                .unwrap_err();
-            assert_eq!(status.code(), tonic::Code::InvalidArgument);
-            service.publish(respond("127.0.0.1:2", 2.0)).await.unwrap();
         };
 
         // Both workers stay connected and there is no deadline, so the round
         // only completes if the invalid response ends the wait for its worker.
         let weights = tensor_map(1.0);
         let (results, ()) = tokio::time::timeout(Duration::from_secs(5), async {
-            tokio::join!(job.fit_round(&weights), responses)
+            tokio::join!(job.fit_round(Uuid::new_v4(), &weights), responses)
         })
         .await
         .expect("must not hang");
 
         let results = results.unwrap();
         assert_eq!(results.len(), 1);
-        assert_eq!(results[0].addr, "127.0.0.1:2".parse().unwrap());
+        assert_eq!(results[0].worker_id, valid_id);
     }
 }

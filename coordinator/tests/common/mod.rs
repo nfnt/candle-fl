@@ -3,61 +3,258 @@
 //! as `worker::bin::worker` without any of the ML machinery (no `LeNet`, no
 //! `FashionMNIST` download), so tests run in milliseconds.
 
-use std::net::SocketAddr;
+use std::{
+    net::SocketAddr,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use candle_core::{Device, Tensor};
 use coordinator::{
     candlefl::{
-        FitMetrics, FitResponse, WeightsResponse, WorkerMessage, command_server::CommandServer,
-        coordinator_message, publisher_client::PublisherClient, publisher_server::PublisherServer,
+        FitMetrics, FitRequest, FitResponse, SubscribeRequest, WeightsRequest, WeightsResponse,
+        WorkerMessage, command_server::CommandServer, coordinator_message,
+        publisher_client::PublisherClient, publisher_server::PublisherServer,
         subscriber_client::SubscriberClient, subscriber_server::SubscriberServer, worker_message,
     },
+    checkpoint::MemoryStore,
     service::{CommandService, PublisherService, SubscriberService},
     state::State,
-    strategy::FedAvg,
+    strategy::{FedAvg, Runner},
 };
-use tokio::{net::TcpListener, task::JoinHandle};
+use tokio::{
+    net::TcpListener,
+    runtime::{Builder, Runtime},
+    sync::{Notify, Semaphore, mpsc},
+    task::JoinHandle,
+};
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::transport::{Channel, Server};
+use uuid::Uuid;
 
 /// A coordinator running the real `Command`/`Publisher`/`Subscriber`
 /// services on a real (loopback) socket, so tests exercise the full gRPC
 /// protocol instead of calling `State`/`Job` directly in-process.
 pub struct TestCoordinator {
     pub addr: SocketAddr,
-    server_task: JoinHandle<()>,
+    /// Separate from the test's runtime, so that dropping the coordinator
+    /// ends everything that belongs to it at once, like killing its process:
+    /// connections and the running job, too.
+    runtime: Option<Runtime>,
 }
 
 impl TestCoordinator {
     pub async fn start() -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0")
+        Self::run("127.0.0.1:0".parse().unwrap(), None).await
+    }
+
+    /// Start a coordinator with checkpoints in `store`.
+    pub async fn start_with_store(store: &MemoryStore) -> Self {
+        Self::run("127.0.0.1:0".parse().unwrap(), Some(store.clone())).await
+    }
+
+    /// Start a coordinator in place of one that was dropped.
+    pub async fn restart(addr: SocketAddr, store: &MemoryStore) -> Self {
+        Self::run(addr, Some(store.clone())).await
+    }
+
+    async fn run(addr: SocketAddr, store: Option<MemoryStore>) -> Self {
+        let runtime = Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("a runtime");
+
+        let addr = runtime
+            .spawn(async move {
+                let listener = TcpListener::bind(addr).await.expect("bind the address");
+                let addr = listener.local_addr().expect("a local address");
+
+                let state = State::new();
+                let runner = match store {
+                    Some(store) => {
+                        let grace = Duration::from_secs(10);
+                        Runner::with_store(FedAvg::new(), state.clone(), Arc::new(store), grace)
+                    }
+                    None => Runner::new(FedAvg::new(), state.clone()),
+                };
+                runner.resume().await.expect("the store to be readable");
+
+                let server = Server::builder()
+                    .add_service(CommandServer::new(CommandService::new(runner)))
+                    .add_service(PublisherServer::new(PublisherService::new(state.clone())))
+                    .add_service(SubscriberServer::new(SubscriberService::new(state)))
+                    .serve_with_incoming(TcpListenerStream::new(listener));
+                tokio::spawn(async move {
+                    server.await.expect("the server doesn't fail to run");
+                });
+                addr
+            })
             .await
-            .expect("bind an ephemeral port");
-        let addr = listener.local_addr().expect("a local address");
-        let incoming = TcpListenerStream::new(listener);
+            .expect("the coordinator to start");
 
-        let state = State::new();
-        let command_service = CommandService::new(FedAvg::new(), state.clone());
-        let publisher_service = PublisherService::new(state.clone());
-        let subscriber_service = SubscriberService::new(state);
-
-        let server_task = tokio::spawn(async move {
-            Server::builder()
-                .add_service(CommandServer::new(command_service))
-                .add_service(PublisherServer::new(publisher_service))
-                .add_service(SubscriberServer::new(subscriber_service))
-                .serve_with_incoming(incoming)
-                .await
-                .expect("the server doesn't fail to run");
-        });
-
-        Self { addr, server_task }
+        Self {
+            addr,
+            runtime: Some(runtime),
+        }
     }
 }
 
 impl Drop for TestCoordinator {
     fn drop(&mut self) {
-        self.server_task.abort();
+        if let Some(runtime) = self.runtime.take() {
+            // Wait until the listener is closed, otherwise `restart` might not
+            // be able to bind its address again. A runtime can't be dropped
+            // in an async context, so this needs another thread.
+            let _ = std::thread::spawn(move || drop(runtime)).join();
+        }
+    }
+}
+
+/// Like `worker::bin::worker`, a worker that connects again when it loses its
+/// connection, and keeps the result of its latest round. A test controls when
+/// each training ends.
+pub struct PersistentWorker {
+    /// Receives the round ID of each training that starts.
+    pub started: mpsc::UnboundedReceiver<String>,
+    /// Each permit finishes one training.
+    pub finish: Arc<Semaphore>,
+    /// Receives the round ID of each training that ends.
+    pub finished: mpsc::UnboundedReceiver<String>,
+    /// Makes the worker lose its connection, and connect again.
+    pub disconnect: Arc<Notify>,
+    task: JoinHandle<()>,
+}
+
+impl Drop for PersistentWorker {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl PersistentWorker {
+    /// Connect a worker that responds with a fixed tensor value under key
+    /// "a". Returns once it is subscribed.
+    pub async fn connect(addr: SocketAddr, value: f64) -> Self {
+        let channel = Channel::builder(format!("http://{addr}").parse().unwrap())
+            .connect()
+            .await
+            .expect("connect to the test coordinator");
+
+        let worker_id = Uuid::new_v4().to_string();
+        let (started_tx, started) = mpsc::unbounded_channel();
+        let (finished_tx, finished) = mpsc::unbounded_channel();
+        let (subscribed_tx, mut subscribed) = mpsc::unbounded_channel();
+        let finish = Arc::new(Semaphore::new(0));
+        let disconnect = Arc::new(Notify::new());
+
+        let task = tokio::spawn({
+            let finish = Arc::clone(&finish);
+            let disconnect = Arc::clone(&disconnect);
+            async move {
+                // The latest round and, once it is finished, its result.
+                let latest = Arc::new(Mutex::new((String::new(), None)));
+                loop {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    let request = SubscribeRequest {
+                        worker_id: worker_id.clone(),
+                    };
+                    let Ok(stream) = SubscriberClient::new(channel.clone())
+                        .subscribe(request)
+                        .await
+                    else {
+                        continue;
+                    };
+                    let mut stream = stream.into_inner();
+                    let _ = subscribed_tx.send(());
+
+                    while let Ok(Some(message)) = tokio::select! {
+                        message = stream.message() => message,
+                        () = disconnect.notified() => Ok(None),
+                    } {
+                        let weights = safetensors::serialize(fixed_weights(value), None).unwrap();
+                        let mut publisher = PublisherClient::new(channel.clone());
+                        match message.message.expect("a message") {
+                            coordinator_message::Message::WeightsRequest(request) => {
+                                let response =
+                                    weights_response(request, worker_id.clone(), weights);
+                                let _ = publisher.publish(response).await;
+                            }
+                            coordinator_message::Message::FitRequest(request) => {
+                                let round_id = request.round_id.clone();
+                                let known = {
+                                    let mut latest = latest.lock().unwrap();
+                                    if latest.0 == round_id {
+                                        Some(latest.1.clone())
+                                    } else {
+                                        *latest = (round_id.clone(), None);
+                                        None
+                                    }
+                                };
+                                match known {
+                                    Some(Some(response)) => {
+                                        let _ = publisher.publish(response).await;
+                                        continue;
+                                    }
+                                    Some(None) => continue,
+                                    None => {}
+                                }
+
+                                let response =
+                                    fit_response(request, worker_id.clone(), weights, None);
+                                let _ = started_tx.send(round_id.clone());
+                                let finish = Arc::clone(&finish);
+                                let finished_tx = finished_tx.clone();
+                                let latest = Arc::clone(&latest);
+                                tokio::spawn(async move {
+                                    finish.acquire().await.unwrap().forget();
+                                    latest.lock().unwrap().1 = Some(response.clone());
+                                    let _ = publisher.publish(response).await;
+                                    let _ = finished_tx.send(round_id);
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        subscribed.recv().await.expect("the worker to subscribe");
+
+        Self {
+            started,
+            finish,
+            finished,
+            disconnect,
+            task,
+        }
+    }
+}
+
+fn weights_response(request: WeightsRequest, worker_id: String, weights: Vec<u8>) -> WorkerMessage {
+    WorkerMessage {
+        message: Some(worker_message::Message::WeightsResponse(WeightsResponse {
+            job_id: request.job_id,
+            round_id: request.round_id,
+            worker_id,
+            weights,
+        })),
+    }
+}
+
+fn fit_response(
+    request: FitRequest,
+    worker_id: String,
+    weights: Vec<u8>,
+    metrics: Option<FitMetrics>,
+) -> WorkerMessage {
+    WorkerMessage {
+        message: Some(worker_message::Message::FitResponse(FitResponse {
+            job_id: request.job_id,
+            round_id: request.round_id,
+            worker_id,
+            weights,
+            metrics,
+        })),
     }
 }
 
@@ -129,8 +326,11 @@ impl FakeWorker {
             .await
             .expect("connect to the test coordinator");
 
+        let worker_id = Uuid::new_v4().to_string();
         let mut stream = SubscriberClient::new(channel.clone())
-            .subscribe(())
+            .subscribe(SubscribeRequest {
+                worker_id: worker_id.clone(),
+            })
             .await
             .expect("subscribe")
             .into_inner();
@@ -155,20 +355,15 @@ impl FakeWorker {
                 let bytes = safetensors::serialize(&weights, None).unwrap();
 
                 let response = match message {
-                    coordinator_message::Message::WeightsRequest(req) => WorkerMessage {
-                        message: Some(worker_message::Message::WeightsResponse(WeightsResponse {
-                            job_id: req.job_id,
-                            weights: bytes,
-                        })),
-                    },
-                    coordinator_message::Message::FitRequest(req) => WorkerMessage {
-                        message: Some(worker_message::Message::FitResponse(FitResponse {
-                            job_id: req.job_id,
-                            weights: bytes,
-                            metrics: metrics
-                                .map(|(loss, num_examples)| FitMetrics { loss, num_examples }),
-                        })),
-                    },
+                    coordinator_message::Message::WeightsRequest(request) => {
+                        weights_response(request, worker_id.clone(), bytes)
+                    }
+                    coordinator_message::Message::FitRequest(request) => fit_response(
+                        request,
+                        worker_id.clone(),
+                        bytes,
+                        metrics.map(|(loss, num_examples)| FitMetrics { loss, num_examples }),
+                    ),
                 };
 
                 let _ = PublisherClient::new(channel.clone())

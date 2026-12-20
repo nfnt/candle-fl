@@ -12,6 +12,9 @@ message WorkerMessage {
 message WeightsResponse {
     string job_id = 1;
     bytes weights = 2;
+    // The round ID of the request that this responds to.
+    string round_id = 3;
+    string worker_id = 4;
 }
 
 message FitResponse {
@@ -19,6 +22,9 @@ message FitResponse {
     bytes weights = 2;
     // Absent if the worker could not produce metrics for this round.
     FitMetrics metrics = 3;
+    // The round ID of the request that this responds to.
+    string round_id = 4;
+    string worker_id = 5;
 }
 
 message FitMetrics {

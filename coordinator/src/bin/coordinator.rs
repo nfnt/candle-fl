@@ -8,7 +8,7 @@ use coordinator::{
     },
     service::{CommandService, PublisherService, SubscriberService},
     state::State,
-    strategy::FedAvg,
+    strategy::{FedAvg, Runner},
 };
 use tonic::transport::Server;
 use tonic_health::server::health_reporter;
@@ -28,6 +28,20 @@ struct Args {
     /// a round regardless of this setting.
     #[arg(long)]
     worker_deadline_secs: Option<u64>,
+
+    /// Checkpoint jobs to the Redis server (version 6 or newer) at this URL,
+    /// and resume an interrupted job on startup. Without it, jobs are only
+    /// kept in memory.
+    #[cfg(feature = "redis")]
+    #[arg(long, env = "REDIS_URL", hide_env_values = true)]
+    redis_url: Option<String>,
+
+    /// How long a job waits for its workers to connect again before it
+    /// continues without the missing ones, after a restart or after losing
+    /// the connection to all of them.
+    #[cfg(feature = "redis")]
+    #[arg(long, default_value_t = 60)]
+    resume_grace_secs: u64,
 }
 
 #[tokio::main]
@@ -41,7 +55,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let state = State::with_deadline(deadline);
 
-    let command_service = CommandService::new(FedAvg::new(), state.clone());
+    // This has to happen before clients can connect, so that none of them can
+    // start another job first.
+    #[cfg(feature = "redis")]
+    let runner = match &args.redis_url {
+        Some(url) => {
+            let grace = Duration::from_secs(args.resume_grace_secs);
+            checkpointing_runner(url, grace, state.clone()).await?
+        }
+        None => Runner::new(FedAvg::new(), state.clone()),
+    };
+    #[cfg(not(feature = "redis"))]
+    let runner = Runner::new(FedAvg::new(), state.clone());
+
+    let command_service = CommandService::new(runner);
     let publisher_service = PublisherService::new(state.clone());
     let subscriber_service = SubscriberService::new(state.clone());
 
@@ -74,4 +101,33 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .await?;
 
     Ok(())
+}
+
+/// A runner that checkpoints to Redis, with the interrupted job resumed.
+#[cfg(feature = "redis")]
+async fn checkpointing_runner(
+    url: &str,
+    grace: Duration,
+    state: State,
+) -> Result<Runner<FedAvg>, Box<dyn std::error::Error>> {
+    use std::sync::Arc;
+
+    use coordinator::{
+        checkpoint::{Error as CheckpointError, RedisStore},
+        strategy::Error,
+    };
+
+    let store = RedisStore::connect(url).await?;
+    info!("connected to Redis");
+
+    let runner = Runner::with_store(FedAvg::new(), state, Arc::new(store), grace);
+    match runner.resume().await {
+        Ok(_) => {}
+        // Trying again wouldn't help, so don't let this prevent new jobs.
+        Err(Error::Checkpoint(error @ CheckpointError::Invalid(_))) => {
+            tracing::error!(%error, "can't resume the interrupted job");
+        }
+        Err(error) => return Err(error.into()),
+    }
+    Ok(runner)
 }
